@@ -581,7 +581,8 @@ class Syncer:
             )
         at_ns = moments.of(now)
         answer = await self._role.compute_date(
-            spot=ops.SpotDateInputs(pair_instrument_ids=[base_id, quote_id], at_ns=at_ns), as_of_ns=at_ns
+            spot=ops.SpotDateInputs(pair_instrument_ids=[base_id, quote_id], at_ns=at_ns),
+            as_of_ns=at_ns,
         )
         if answer.outcome == ops.DATE_OUTCOME_COMPUTED and answer.date:
             rule = answer.basis.rule

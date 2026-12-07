@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.11.0
 
+- SDK 0.38.0, contract 31: runs on a core of contract 31, which refuses older plugins.
 - Listing the OANDA accounts is retried with a bounded back-off after a server error or no answer, and "List again" on Connections (`list_accounts_again`) asks at once.
 
 ## 0.10.0

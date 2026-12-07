@@ -544,8 +544,8 @@ class Trader(connectivity.Role):
                     await self._resume(placement, order, listed.executions)
             for placement in listed.placements:
                 await self._resume(placement, orders.get(placement.order_id), listed.executions)
-            if listed.HasField("as_of"):
-                self.watermark = listed.as_of
+            if listed.HasField("watermark"):
+                self.watermark = listed.watermark
             if not listed.next_cursor:
                 return
             cursor = listed.next_cursor
@@ -776,8 +776,8 @@ class Trader(connectivity.Role):
             stated = priced.currency_code or (
                 await self._currency_of(priced.instrument_id) if priced.instrument_id else ""
             )
-        if order.quote_currency:
-            quote = await self._currency_of(order.quote_currency)
+        if order.quote_currency_instrument_id:
+            quote = await self._currency_of(order.quote_currency_instrument_id)
             if not quote:
                 return "", "", "the order's quote currency is no currency's cash instrument"
             if stated and stated != quote:
@@ -787,7 +787,7 @@ class Trader(connectivity.Role):
                     "",
                     f"the order's price is in {stated}, not its quote currency {quote}",
                 )
-            return quote, str(order.quote_currency), ""
+            return quote, str(order.quote_currency_instrument_id), ""
         if not stated:
             return (
                 "",
@@ -890,7 +890,10 @@ class Trader(connectivity.Role):
         base = await self._currency_of(order.instrument_id)
         if not base:
             return "the order's instrument is no currency's cash instrument", None
-        if order.dealt_currency and order.dealt_currency != order.instrument_id:
+        if (
+            order.dealt_currency_instrument_id
+            and order.dealt_currency_instrument_id != order.instrument_id
+        ):
             return (
                 "OANDA takes the quantity in units of the base currency; this order deals in "
                 "the other currency",
@@ -1449,7 +1452,9 @@ class Trader(connectivity.Role):
         """The date read's spot date for the pair at a moment (W3.20), or
         None where it answers none: never a date worked out here."""
         settles = await self.compute_date(
-            spot=ops.SpotDateInputs(pair_instrument_ids=[base_instrument, quote_instrument], at_ns=at_ns),
+            spot=ops.SpotDateInputs(
+                pair_instrument_ids=[base_instrument, quote_instrument], at_ns=at_ns
+            ),
             as_of_ns=at_ns,
         )
         if settles.outcome == ops.DATE_OUTCOME_COMPUTED and settles.date:
