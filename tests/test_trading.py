@@ -69,7 +69,10 @@ def test_a_buy_is_sent_as_oandas_units_and_its_fill_moves_both_legs() -> None:
     # The value date is the date read's, asked with the pair's two cash
     # instruments and the fill's moment; OANDA states none beside it.
     (asked,) = recorder.on("ComputeDate")
-    assert list(asked.spot.pair) == [EUR, USD] and asked.spot.at_ns == fill.trade_time_ns
+    assert (
+        list(asked.spot.pair_instrument_ids) == [EUR, USD]
+        and asked.spot.at_ns == fill.trade_time_ns
+    )
     assert fill.computed_settlement_date == "2026-10-15" and fill.settlement_date == ""
     # OANDA's trading day: 11:00 in New York is the 13th's.
     assert fill.trade_date == "2026-10-13"
@@ -376,7 +379,7 @@ def test_each_roll_charges_its_financing_and_moves_the_value_date() -> None:
     assert charge.trade_date == charge.settlement_date == "2026-10-14"
     (roll,) = recorder.on("ReportValueDateRoll")
     assert roll.venue_account_code == ACCOUNT
-    assert list(roll.pair) == [EUR, USD]
+    assert list(roll.pair_instrument_ids) == [EUR, USD]
     assert (roll.from_value_date, roll.to_value_date) == ("2026-10-15", "2026-10-16")
     assert roll.rolled_at_ns == moments.ns(CUT_13)
     assert list(roll.charge_ids) == ["CHG-1"]
@@ -384,7 +387,7 @@ def test_each_roll_charges_its_financing_and_moves_the_value_date() -> None:
     assert roll.raw_record.key.endswith("/financing")
     # The roll's date is the date read's, asked at the roll's moment.
     asked = [c for c in recorder.on("ComputeDate") if c.spot.at_ns == roll.rolled_at_ns]
-    assert asked and list(asked[0].spot.pair) == [EUR, USD]
+    assert asked and list(asked[0].spot.pair_instrument_ids) == [EUR, USD]
     # The trade opened outside the platform before the plugin started is
     # financed too, and charged to nothing: it is the account's history.
 

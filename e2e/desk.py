@@ -113,10 +113,10 @@ class Oms(oms.Role):
     async def on_alert_changed(self, heard):
         pass
 
-    async def on_booking_updated(self, heard):
+    async def on_booking_changed(self, heard):
         pass
 
-    async def on_order_updated(self, heard):
+    async def on_order_changed(self, heard):
         pass
 
 
@@ -130,10 +130,10 @@ class Ems(ems.Role):
     async def on_execution_recorded(self, heard):
         pass
 
-    async def on_order_updated(self, heard):
+    async def on_order_changed(self, heard):
         pass
 
-    async def on_placement_updated(self, heard):
+    async def on_placement_changed(self, heard):
         pass
 
 
@@ -173,7 +173,7 @@ class Desk:
                 limit_price=limit_of(query) if kind == "limit" else None,
                 time_in_force=tif,
                 expire_date="2026-12-31" if tif == ops.TIME_IN_FORCE_GOOD_TILL_DATE else "",
-                quote_currency=one(query, "quote_currency"),
+                quote_currency_instrument_id=one(query, "quote_currency"),
                 idempotency_key=one(query, "key"),
                 acting_for=caller,
             )

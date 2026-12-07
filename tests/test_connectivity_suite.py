@@ -321,7 +321,7 @@ def test_the_fill_case_asks_the_spot_inputs() -> None:
     assert execution.settlement_date_basis.rule.subject == "EUR/USD"
     assert execution.raw_record.key
     (asked,) = recorder.on("ComputeDate")
-    assert asked.HasField("spot") and list(asked.spot.pair) and asked.spot.at_ns
+    assert asked.HasField("spot") and list(asked.spot.pair_instrument_ids) and asked.spot.at_ns
 
 
 def test_a_plugin_sending_on_a_pause_fails_the_suite() -> None:

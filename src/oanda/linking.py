@@ -175,7 +175,7 @@ class Links:
     async def offered(self, acting_for: str) -> Offered:
         """The deployment's accounts, for the admin the header names."""
         try:
-            read = await self._role.read_accounts_for_linking(acting_for=acting_for)
+            read = await self._role.list_accounts(acting_for=acting_for)
         except meridian.MeridianError as failed:
             return Offered(refused=refusal(failed))
         return Offered(
