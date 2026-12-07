@@ -242,8 +242,8 @@ cancel, a pause, a stop and a restart. **On a controlled clock** (decision
 coming Tuesday at 12:00 New York, so its fills trade on a Tuesday and its
 roll is that day's 17:00, whatever day the e2e runs; the clock runs on from
 there and is only ever set forward. Trading is enabled on Connection, by
-the account's venue account code. The Makefile pins core v27's runtime and
-harness as published (core a5da59a, merged as 6d346b3, chart 0.1.310);
+the account's venue account code. The Makefile pins core v31's runtime and
+harness as published (core 31c7ce7, merged as 6a2f4f53, chart 0.1.804);
 `make e2e RUNTIME_IMAGE=... HARNESS_IMAGE=...` tries another.
 
 **Safety:** tests and `make e2e` use the synthetic OANDA only. Any run on a

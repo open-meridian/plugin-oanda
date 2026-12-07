@@ -49,7 +49,7 @@ OANDA as a partner: it is a vendor whose published API the plugin uses.
 - **A pair is not an instrument** (ruled 2026-10-13, Q6). An FX order is an
   order in the base currency's cash instrument, its limit or stop price in
   the quote currency, and from contract v23 it names the quote currency's
-  cash instrument (`Order.quote_currency`), so a market order names its pair
+  cash instrument (`Order.quote_currency_instrument_id`), so a market order names its pair
   too; the pair map (`pairs.py`) finds the instrument OANDA quotes it as,
   only in that order, never turned round. Prices are OANDA's, as it quotes
   them.
@@ -148,7 +148,7 @@ OANDA as a partner: it is a vendor whose published API the plugin uses.
   reports what it reaches (`self.report_external_accounts`, at start and
   when that changes), an admin of the plugin links each on its own Manage
   page (`self.link_external_account(..., acting_for=request.caller.header)`,
-  the accounts offered from `self.read_accounts_for_linking`), and which are
+  the accounts offered from `self.list_accounts`), and which are
   linked is the plugin's account scope (`plugin.account_scope()`, its
   `links`), read rather than kept.
 - **On a plugin holding several roles, name the roles each declaration
@@ -178,7 +178,7 @@ OANDA as a partner: it is a vendor whose published API the plugin uses.
   heartbeat). Build no summary page or tiles of your own; report figures
   only where the plugin has work worth counting.
 - **Hear what the plugin's roles hear in each role's class** (SDK 0.35), an
-  `on_<row>` method per row (`on_custodial_position_updated`), the classes
+  `on_<row>` method per row (`on_custodial_position_changed`), the classes
   registered with `meridian.run(roles=[...])`, and keep nothing of it: the SDK
   reads the store on every start and after any gap, loss or broken stream,
   handing what it read on as `heard.caught_up`. A handler sees each change

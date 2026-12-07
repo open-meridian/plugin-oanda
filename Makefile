@@ -30,7 +30,7 @@ CLI_CONTEXT := $(if $(MERIDIAN_BIN),--build-context cli=$(MERIDIAN_BIN),)
 
 # The released runtime `make e2e` proves the plugin against, by tag and
 # digest, and core's plugin harness published with it, by the same commit's
-# tag and its digest: core 50d6f0a, contract v23, as published (chart 0.1.303).
+# tag and its digest.
 # Moved together by a deliberate commit. `make e2e RUNTIME_IMAGE=...:latest
 # HARNESS_IMAGE=...:latest` tries a newer core; e2e-latest.yaml does that
 # weekly.
