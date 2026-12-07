@@ -113,10 +113,10 @@ class Oms(oms.Role):
     async def on_alert_changed(self, heard):
         pass
 
-    async def on_booking_updated(self, heard):
+    async def on_booking_changed(self, heard):
         pass
 
-    async def on_order_updated(self, heard):
+    async def on_order_changed(self, heard):
         pass
 
 
@@ -130,10 +130,10 @@ class Ems(ems.Role):
     async def on_execution_recorded(self, heard):
         pass
 
-    async def on_order_updated(self, heard):
+    async def on_order_changed(self, heard):
         pass
 
-    async def on_placement_updated(self, heard):
+    async def on_placement_changed(self, heard):
         pass
 
 

@@ -344,7 +344,7 @@ async def test_a_tool_answers_while_the_read_waits_at_the_sidecar(
         share.open()
         await stopped(task)
     assert answered.data["external_accounts"], answered.data
-    assert not share.refused["ReadAccountsForLinking"]
+    assert not share.refused["ListAccounts"]
 
 
 async def test_nothing_is_recorded_twice_when_the_class_is_started_again(

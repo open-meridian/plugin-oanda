@@ -604,7 +604,7 @@ class Trader(connectivity.Role):
 
     # ── Hearing ─────────────────────────────────────────────────────────
 
-    async def on_placement_updated(self, heard: Any) -> None:
+    async def on_placement_changed(self, heard: Any) -> None:
         placement: ops.Placement = heard.message.placement
         if placement.connectivity_instance_id != self.me:
             return
@@ -1449,7 +1449,7 @@ class Trader(connectivity.Role):
         """The date read's spot date for the pair at a moment (W3.20), or
         None where it answers none: never a date worked out here."""
         settles = await self.compute_date(
-            spot=ops.SpotDateInputs(pair=[base_instrument, quote_instrument], at_ns=at_ns),
+            spot=ops.SpotDateInputs(pair_instrument_ids=[base_instrument, quote_instrument], at_ns=at_ns),
             as_of_ns=at_ns,
         )
         if settles.outcome == ops.DATE_OUTCOME_COMPUTED and settles.date:
@@ -1969,7 +1969,7 @@ class Trader(connectivity.Role):
         for n, from_date in enumerate(froms):
             await self.report_value_date_roll(
                 venue_account_code=str(held["code"]),
-                pair=[str(held["base"]), str(held["quote"])],
+                pair_instrument_ids=[str(held["base"]), str(held["quote"])],
                 from_value_date=from_date,
                 to_value_date=to,
                 value_date_basis=basis_of(answer.basis),

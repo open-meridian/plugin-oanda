@@ -128,8 +128,8 @@ def order_of(held: ops.Placement, **changes: Any) -> ops.Order:
         quantity=held.quantity,
         order_type=changes.pop("order_type", ops.ORDER_TYPE_LIMIT),
         time_in_force=changes.pop("time_in_force", held.time_in_force),
-        dealt_currency=changes.pop("dealt_currency", ""),
-        quote_currency=changes.pop("quote_currency", ""),
+        dealt_currency_instrument_id=changes.pop("dealt_currency", ""),
+        quote_currency_instrument_id=changes.pop("quote_currency", ""),
         expire_date=changes.pop("expire_date", ""),
     )
     if held.HasField("limit_price"):
@@ -335,8 +335,8 @@ class TradeRig:
         await deliver(
             self.recorder,
             self.trader,
-            "PlacementUpdated",
-            [ops.PlacementUpdatedEvent(placement=each) for each in placements],
+            "PlacementChanged",
+            [ops.PlacementChangedEvent(placement=each) for each in placements],
         )
 
     async def instruct(self, value: ops.TradingInstructionValue) -> None:

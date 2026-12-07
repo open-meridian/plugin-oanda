@@ -55,8 +55,8 @@ def test_a_takeover_mid_send_sends_the_placement_once(monkeypatch: pytest.Monkey
         await deliver(
             recorder,
             taking,
-            "PlacementUpdated",
-            [ops.PlacementUpdatedEvent(placement=held)],
+            "PlacementChanged",
+            [ops.PlacementChangedEvent(placement=held)],
         )
         through.set()
         await mid_send
