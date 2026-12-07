@@ -8,7 +8,7 @@ other's. For each queued one it reads the placement's order from the book
 is an order in the base currency's cash instrument, its limit or stop price
 in the quote currency (plans/an-order-reaches-a-venue-through-the-book,
 "Spot FX needs nothing more"), and from contract v23 the order names the
-quote currency's cash instrument (`Order.quote_currency`, W11.1), so a market
+quote currency's cash instrument (`Order.quote_currency_instrument_id`, W11.1), so a market
 order, which states no price, names its pair too (W11.8). The pair is found
 in the pair map (pairs.py) as OANDA quotes it, and the order sent to OANDA's
 `POST /v3/accounts/{accountID}/orders` in the account the placement's venue
@@ -108,7 +108,7 @@ order ID where one was sent, with its value date as any fill's, so the book
 holds it unmatched until its `ems` accepts it or answers it DK. Its trade's
 financing is reported on no placement, kept unplaced. Once accepted, the
 book creates a placement at filled naming OANDA's order; the plugin hears it
-(PlacementUpdated), reports the trade's financing charges again on it, and
+(PlacementChanged), reports the trade's financing charges again on it, and
 a catch-up roll where OANDA rolled the trade before the accept; the trade's
 later financing is charged to it. OANDA takes no execution acknowledgement,
 and its catalogue says so. Only fills after the plugin first watched the
@@ -758,7 +758,7 @@ class Trader(connectivity.Role):
         """The order's quote currency: its code, the cash instrument the
         order names for it ("" where it names none), and why it has none.
 
-        From contract v23 the order names it (`Order.quote_currency`, W11.1),
+        From contract v23 the order names it (`Order.quote_currency_instrument_id`, W11.1),
         so a market order, which states no price, names its pair (W11.8);
         an order naming none is read from its limit or stop price, in the
         quote currency, as in v22."""

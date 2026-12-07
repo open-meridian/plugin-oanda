@@ -151,7 +151,7 @@ def reasons(recorder: Recorder) -> list[str]:
 
 def test_a_market_order_names_its_quote_currency_and_is_sent() -> None:
     """Contract v23: the order names the pair's quote currency
-    (Order.quote_currency), so a market order, with no price, names EUR_USD."""
+    (Order.quote_currency_instrument_id), so a market order, with no price, names EUR_USD."""
     recorder = Recorder("oanda")
 
     async def work() -> None:
