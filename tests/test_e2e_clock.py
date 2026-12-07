@@ -35,7 +35,7 @@ def calendar(calendar_id: str, closed: list[str]) -> dict[str, Any]:
 
 
 #: What the harness's platform answers for EUR/USD's spot-date rule
-#: (meridian-harness aae501d, platform.py's SPOT_RULES and CALENDARS), its
+#: (meridian-harness 31c7ce7, platform.py's SPOT_RULES and CALENDARS), its
 #: closed days cut to the weeks these tests reach.
 SERVED = {
     "rules": [
