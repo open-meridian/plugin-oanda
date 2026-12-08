@@ -1450,12 +1450,15 @@ class Trader(connectivity.Role):
         self, base_instrument: str, quote_instrument: str, at_ns: int
     ) -> ops.ComputeDateResult | None:
         """The date read's spot date for the pair at a moment (W3.20), or
-        None where it answers none: never a date worked out here."""
+        None where it answers none: never a date worked out here. Asked of
+        the latest rules and calendars held (`as_of_ns` zero), so a rule the
+        deployment pulled after the moment answers the next ask; the moment
+        chooses the trade date, and the answer's basis names the versions."""
         settles = await self.compute_date(
             spot=ops.SpotDateInputs(
                 pair_instrument_ids=[base_instrument, quote_instrument], at_ns=at_ns
             ),
-            as_of_ns=at_ns,
+            as_of_ns=0,
         )
         if settles.outcome == ops.DATE_OUTCOME_COMPUTED and settles.date:
             found: ops.ComputeDateResult = settles

@@ -21,6 +21,7 @@ from rigs import (
     ACCOUNT,
     EUR,
     USD,
+    DatesKept,
     TradeRig,
     asking,
     computed,
@@ -123,6 +124,60 @@ def test_a_fill_waits_for_its_value_date_never_guessed_even_across_a_restart() -
     run(work())
     (fill,) = recorder.on("ReportExecution")
     assert fill.computed_settlement_date == "2026-10-16"
+
+
+def test_a_fill_that_waited_is_reported_once_the_rule_is_kept_after_it() -> None:
+    """The deployment pulls a pair's spot rule when a date read first misses
+    it, so the rule is kept after the fill's moment: the fill that waited is
+    reported on the next poll, once."""
+    recorder = Recorder("oanda")
+    dates = DatesKept()
+
+    async def work() -> None:
+        rig = TradeRig(recorder, dates=dates)
+        await rig.started()
+        held = placement()
+        rig.holds(held)
+        await rig.hear(held)
+        await rig.trader.poll()
+        assert recorder.on("ReportExecution") == [], "never sent with a guessed date"
+        (waiting,) = rig.kept["waiting"].value
+        # The rule kept a second after the fill's moment.
+        dates.kept_at_ns = moments.ns(waiting["time"]) + 1_000_000_000
+        rig.clock.at += timedelta(seconds=5)
+        await rig.trader.poll()
+        assert rig.kept["waiting"].value == []
+        await rig.trader.poll()
+
+    run(work())
+    (fill,) = recorder.on("ReportExecution")
+    assert fill.computed_settlement_date == "2026-10-15"
+    assert fill.settlement_date_basis.rule.version == 1
+    assert fill.idempotency_key == f"fill:{fill.venue_execution_id}"
+    # Each ask names the fill's moment, which chooses the trade date.
+    assert {asked.spot.at_ns for asked in recorder.on("ComputeDate")} == {fill.trade_time_ns}
+
+
+def test_an_order_taken_in_oandas_app_waits_for_a_rule_kept_after_its_fill() -> None:
+    recorder = Recorder("oanda")
+    dates = DatesKept()
+
+    async def work() -> None:
+        rig = TradeRig(recorder, dates=dates)
+        await rig.started()
+        rig.venue.in_the_app("EUR_USD", Decimal(-500))
+        await rig.trader.poll()
+        assert recorder.on("ReportExecution") == []
+        (waiting,) = rig.kept["waiting"].value
+        dates.kept_at_ns = moments.ns(waiting["time"]) + 1_000_000_000
+        rig.clock.at += timedelta(seconds=5)
+        await rig.trader.poll()
+        assert rig.kept["waiting"].value == []
+        await rig.trader.poll()
+
+    run(work())
+    (fill,) = recorder.on("ReportExecution")
+    assert fill.placement_id == "" and fill.computed_settlement_date == "2026-10-15"
 
 
 def test_a_read_only_connection_rejects_unsupported_and_sends_nothing() -> None:
