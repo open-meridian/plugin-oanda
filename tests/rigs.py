@@ -184,6 +184,24 @@ def not_held() -> ops.ComputeDateResult:
     return ops.ComputeDateResult(outcome=ops.DATE_OUTCOME_RULE_NOT_HELD)
 
 
+class DatesKept:
+    """The date read as core answers a recorded time: EUR/USD's spot rule is
+    held from the moment the deployment kept it (`kept_at_ns`; None while it
+    holds none), and a read as of an earlier recorded time is answered rule
+    not held, whenever it is asked. A read as of zero is answered from the
+    latest held."""
+
+    def __init__(self, kept_at_ns: int | None = None) -> None:
+        self.kept_at_ns = kept_at_ns
+
+    def __call__(self, params: ops.ComputeDateParams) -> ops.ComputeDateResult:
+        if self.kept_at_ns is None:
+            return not_held()
+        if params.as_of_ns and params.as_of_ns < self.kept_at_ns:
+            return not_held()
+        return spot_of(params)
+
+
 def resolved(params: ops.ResolveIdentifierParams) -> ops.ResolveIdentifierResult:
     """A currency by its ISO 4217 code, as the deployment pulls it."""
     for held in params.identifiers:
