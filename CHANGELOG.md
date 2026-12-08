@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.1
+
+- Fixed: a fill or roll waiting for its value date is reported once the deployment holds the pair's spot rule; before, it waited for ever.
+
 ## 0.11.0
 
 - SDK 0.38.0, contract 31: runs on a core of contract 31, which refuses older plugins.
