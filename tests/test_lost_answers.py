@@ -1,0 +1,458 @@
+"""A report whose answer is lost, or that the book refuses: it is sent again
+as the same request under the same key until it is answered, only its own
+order waits meanwhile, and nothing is booked twice. The book here holds each
+act by its key and refuses another request under it, as core does.
+SIMULATED ONLY."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import pytest
+from meridian import CallFailed, CommandRefused
+from meridian.plugin.v1 import operations_pb2 as ops
+from meridian.suites import Recorder
+from meridian.v1 import sidecar_pb2
+
+from oanda import synthetic, trading
+from oanda.asked import REFUSED_MOST
+from oanda.trading import execution_id
+
+from rigs import ACCOUNT, TradeRig, not_held, placement, spot_of
+
+ONE = "PLC-01JAE0000000000000000ONE"
+TWO = "PLC-01JAE0000000000000000TWO"
+ACC = "PLC-01JAE0000000000000000ACC"
+
+Picks = Callable[[Any], bool]
+
+
+def every(_: Any) -> bool:
+    return True
+
+
+class Book:
+    """The book's acts by key: the first request under a key is recorded and
+    answered again; another under it is IDEMPOTENCY_CONFLICT."""
+
+    def __init__(self, rig: TradeRig) -> None:
+        self.held: dict[str, tuple[bytes, Any]] = {}
+        self.recorded: dict[str, list[Any]] = {}
+        self.lost: dict[str, Picks] = {}
+        self.refused: dict[str, tuple[Picks, int]] = {}
+        rolled = lambda _: ops.ReportValueDateRollResult()  # noqa: E731
+        for row, reply in (
+            ("ReportExecution", rig._executed),
+            ("ReportCharge", rig._charged),
+            ("ReportValueDateRoll", rolled),
+        ):
+            rig.recorder.answer(row, self._row(row, reply))
+
+    def _row(self, row: str, reply: Callable[[Any], Any]) -> Callable[[Any], Any]:
+        self.recorded[row] = []
+
+        def answered(params: Any) -> Any:
+            asked = params.SerializeToString(deterministic=True)
+            # The SDK mints a key of its own for an act sent with none.
+            key = params.idempotency_key or f"minted-{len(self.held)}"
+            picks, reason = self.refused.get(row, (None, 0))
+            if picks is not None and picks(params):
+                raise CommandRefused(row, "refused", reason)
+            if key not in self.held:
+                self.held[key] = (asked, reply(params))
+                self.recorded[row].append(params)
+            elif self.held[key][0] != asked:
+                raise CommandRefused(row, key, sidecar_pb2.REFUSAL_REASON_IDEMPOTENCY_CONFLICT)
+            if self.lost.get(row, lambda _: False)(params):
+                raise CallFailed(row, "timeout", "no answer in its time")
+            return self.held[key][1]
+
+        return answered
+
+    def fills(self) -> list[str]:
+        """The placement of each fill booked, in order."""
+        return [p.placement_id for p in self.recorded["ReportExecution"]]
+
+    def charges(self) -> list[str]:
+        return [p.placement_id for p in self.recorded["ReportCharge"]]
+
+
+def run(work: Any) -> None:
+    asyncio.run(work)
+
+
+async def polled(rig: TradeRig) -> None:
+    """One poll as the plugin's loop makes it: a failure ends that poll."""
+    try:
+        await rig.trader.poll()
+    except (CallFailed, CommandRefused):
+        rig.trader.shown.error = "this poll stopped"
+
+
+async def placed(rig: TradeRig, pid: str, **terms: Any) -> ops.Placement:
+    held = placement(pid, **terms)
+    rig.holds(held)
+    try:
+        await rig.hear(held)
+    except (CallFailed, CommandRefused):
+        rig.trader.shown.error = "not taken as heard"
+    return held
+
+
+def of(pid: str) -> Picks:
+    return lambda params: params.placement_id == pid
+
+
+def sends(recorder: Recorder, row: str, pid: str) -> list[bytes]:
+    return [
+        p.SerializeToString(deterministic=True)
+        for p in recorder.on(row)
+        if p.placement_id == pid
+    ]
+
+
+async def restarted(rig: TradeRig, *held: ops.Placement) -> None:
+    """The plugin started again on the same storage, the book holding
+    `held`."""
+    rig.holds(*held)
+    rig.trader = rig.make()
+    await rig.trader.start()
+
+
+# ── F1: fills ───────────────────────────────────────────────────────────────
+
+
+def test_a_fill_not_answered_is_sent_again_unchanged_and_only_its_order_waits() -> None:
+    recorder = Recorder("oanda")
+
+    async def work() -> None:
+        rig = TradeRig(recorder)
+        book = Book(rig)
+        await rig.started()
+        book.lost["ReportExecution"] = of(ONE)
+        await placed(rig, ONE)
+        await placed(rig, TWO)
+        await polled(rig)
+        rig.venue.roll()
+        await polled(rig)
+        assert book.fills() == [ONE, TWO], "the second order's fill is reported"
+        assert TWO in book.charges(), "and its financing goes on"
+        assert rig.trader.shown.unanswered > 0 and rig.trader.shown.unanswered_since
+        book.lost.clear()
+        await polled(rig)
+        await polled(rig)
+        asked = sends(recorder, "ReportExecution", ONE)
+        assert len(asked) > 2 and len(set(asked)) == 1, "the same request, however often"
+        assert book.fills() == [ONE, TWO], "booked once"
+        assert sorted(book.charges()) == [ONE, TWO], "each trade's financing charged once"
+        assert rig.trader.shown.unanswered == 0
+        # Its lines caught up to the roll it missed.
+        assert any(
+            r.idempotency_key.startswith("catch-up:")
+            for r in book.recorded["ReportValueDateRoll"]
+        )
+
+    run(work())
+
+
+def test_a_fill_not_answered_is_sent_again_unchanged_after_a_restart() -> None:
+    recorder = Recorder("oanda")
+
+    async def work() -> None:
+        rig = TradeRig(recorder)
+        book = Book(rig)
+        await rig.started()
+        book.lost["ReportExecution"] = every
+        await placed(rig, ONE)
+        await polled(rig)
+        book.lost.clear()
+        # The book booked it: the order is filled, and not worked again.
+        await restarted(rig, placement(ONE, filled=True))
+        await polled(rig)
+        await polled(rig)
+        assert len(set(sends(recorder, "ReportExecution", ONE))) == 1
+        assert book.fills() == [ONE] and rig.trader.shown.unanswered == 0
+        rig.venue.roll()
+        await polled(rig)
+        assert book.charges() == [ONE], "its trade's financing is charged"
+
+    run(work())
+
+
+def _as_0_11_1(rig: TradeRig, since: str) -> None:
+    """The folder as 0.11.1 leaves it where a fill's answer was lost: the
+    cursor before the fill, and no file of the requests not answered."""
+    rig.kept["cursor"].value[ACCOUNT] = since
+    rig.kept["cursor"].save()
+    rig.kept["waiting"].value.clear()
+    rig.kept["waiting"].save()
+    asked = rig.storage / "state" / "asked.json"
+    if asked.exists():
+        asked.unlink()
+
+
+def test_a_fill_0_11_1_left_blocked_is_held_by_the_book_and_the_reading_goes_on() -> None:
+    recorder = Recorder("oanda")
+
+    async def work() -> None:
+        rig = TradeRig(recorder)
+        book = Book(rig)
+        await rig.started()
+        since = rig.kept["cursor"].value[ACCOUNT]
+        book.lost["ReportExecution"] = every
+        await placed(rig, ONE)
+        book.lost.clear()
+        _as_0_11_1(rig, since)
+        await restarted(rig, placement(ONE, filled=True))
+        await polled(rig)
+        await polled(rig)
+        await placed(rig, TWO)
+        await polled(rig)
+        assert book.fills() == [ONE, TWO]
+        assert rig.kept["waiting"].value == [], "nothing waits for ever"
+        rig.venue.roll()
+        await polled(rig)
+        assert sorted(book.charges()) == [ONE, TWO]
+
+    run(work())
+
+
+def test_a_fill_taken_outside_and_left_blocked_is_held_and_adopted_once_accepted() -> None:
+    """The key's conflict is the book holding it, logged by its name; and
+    where the desk accepted it meanwhile, its trade is the placement's."""
+    recorder = Recorder("oanda")
+
+    async def work(caplog: pytest.LogCaptureFixture | None = None) -> None:
+        rig = TradeRig(recorder)
+        book = Book(rig)
+        await rig.started()
+        since = rig.kept["cursor"].value[ACCOUNT]
+        book.lost["ReportExecution"] = every
+        order_id = rig.venue.in_the_app("EUR_USD", Decimal(2000))
+        await polled(rig)
+        book.lost.clear()
+        _as_0_11_1(rig, since)
+        await restarted(rig, placement(ACC, venue_order_id=order_id, filled=True))
+        await polled(rig)
+        await placed(rig, TWO)
+        rig.orders.append(rig.orders[0])
+        await polled(rig)
+        assert book.fills() == ["", TWO]
+        rig.venue.roll()
+        await polled(rig)
+        assert sorted(book.charges()) == sorted([ACC, TWO])
+
+    run(work())
+
+
+def test_a_conflict_on_a_fills_key_is_logged_by_name(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def work() -> None:
+        rig = TradeRig(Recorder("oanda"))
+        book = Book(rig)
+        await rig.started()
+        conflict = sidecar_pb2.REFUSAL_REASON_IDEMPOTENCY_CONFLICT
+        book.refused["ReportExecution"] = (of(ONE), conflict)
+        await placed(rig, ONE)
+        await placed(rig, TWO)
+        await polled(rig)
+        assert book.fills() == [TWO]
+        assert rig.trader.shown.unanswered == 0 and rig.trader.shown.refused == 0
+
+    run(work())
+    assert any("IDEMPOTENCY_CONFLICT" in r.getMessage() and ONE in r.getMessage()
+               for r in caplog.records)  # fmt: skip
+
+
+@pytest.mark.parametrize("outside", [False, True])
+def test_a_fill_refused_for_good_stops_nothing_but_itself_and_is_shown(outside: bool) -> None:
+    async def work() -> None:
+        rig = TradeRig(Recorder("oanda"))
+        book = Book(rig)
+        await rig.started()
+        pid = "" if outside else ONE
+        book.refused["ReportExecution"] = (
+            of(pid),
+            sidecar_pb2.REFUSAL_REASON_EXECUTION_ID_SOURCE_CHANGED,
+        )
+        if outside:
+            rig.venue.in_the_app("EUR_USD", Decimal(2000))
+        else:
+            await placed(rig, ONE)
+        await polled(rig)
+        await placed(rig, TWO)
+        await polled(rig)
+        assert book.fills() == [TWO]
+        shown = rig.trader.shown
+        assert shown.refused == 1 and shown.unanswered == 0
+        assert "EXECUTION_ID_SOURCE_CHANGED" in shown.refused_last
+        assert ACCOUNT in shown.refused_last
+        # Shown after a restart too.
+        await restarted(rig)
+        await polled(rig)
+        assert rig.trader.shown.refused == 1
+
+    run(work())
+
+
+def test_a_refusal_that_may_clear_is_asked_again_before_it_is_set_aside() -> None:
+    async def work() -> None:
+        rig = TradeRig(Recorder("oanda"))
+        book = Book(rig)
+        await rig.started()
+        book.refused["ReportExecution"] = (of(ONE), sidecar_pb2.REFUSAL_REASON_ORDER_STATE)
+        await placed(rig, ONE)
+        await polled(rig)
+        assert rig.trader.shown.refused == 0
+        book.refused.clear()
+        await polled(rig)
+        assert book.fills() == [ONE]
+        book.refused["ReportExecution"] = (of(TWO), sidecar_pb2.REFUSAL_REASON_ORDER_STATE)
+        await placed(rig, TWO)
+        for _ in range(REFUSED_MOST):
+            await polled(rig)
+        assert rig.trader.shown.refused == 1 and rig.trader.shown.unanswered == 0
+
+    run(work())
+
+
+def test_an_orders_reports_never_overtake_its_fill() -> None:
+    """A partial fill not answered, then the rest cancelled and a second
+    fill: each is reported after it, in OANDA's order."""
+    recorder = Recorder("oanda")
+
+    async def work() -> None:
+        rig = TradeRig(recorder)
+        book = Book(rig)
+        await rig.started()
+        await placed(rig, ONE, quantity=f"{synthetic.WORKS}")
+        (order,) = rig.venue.orders()
+        text = rig.venue._clock.text
+        filled = []
+        for units in ("3000", "2000"):
+            filled += [rig.venue._add(
+                "ORDER_FILL", text(), orderID=order["id"], clientOrderID=ONE,
+                instrument="EUR_USD", units=units, fullVWAP="1.08000", price="1.08000",
+            )["id"]]  # fmt: skip
+        rig.venue._add("ORDER_CANCEL", text(), orderID=order["id"], clientOrderID=ONE,
+                       reason="CLIENT_REQUEST")  # fmt: skip
+        book.lost["ReportExecution"] = every
+        await polled(rig)
+        await polled(rig)
+        asked = {p.venue_execution_id for p in recorder.on("ReportExecution")}
+        assert asked == {execution_id(ACCOUNT, filled[0])}, "the second fill waits"
+        cancelled = ops.PLACEMENT_EVENT_CANCELLED
+        assert all(p.event != cancelled for p in recorder.on("ReportPlacement"))
+        book.lost.clear()
+        await polled(rig)
+        await polled(rig)
+
+    run(work())
+    told = [s for s in recorder.sent if s.row in ("ReportExecution", "ReportPlacement")]
+    assert told[-1].row == "ReportPlacement"
+    assert told[-1].params.event == ops.PLACEMENT_EVENT_CANCELLED
+    assert told[-2].row == "ReportExecution"
+
+
+def test_what_waits_is_bounded_and_the_rest_is_left_at_oanda(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(trading, "KEPT_MOST", 2, raising=False)
+
+    async def work() -> None:
+        rig = TradeRig(Recorder("oanda"))
+        book = Book(rig)
+        await rig.started()
+        book.lost["ReportExecution"] = every
+        for _ in range(4):
+            rig.venue.in_the_app("EUR_USD", Decimal(1000))
+        for _ in range(4):
+            await polled(rig)
+        assert len(rig.kept["waiting"].value) == 2 and rig.trader.shown.full
+        book.lost.clear()
+        for _ in range(3):
+            await polled(rig)
+        assert len(book.fills()) == 4 and not rig.trader.shown.full
+        assert rig.kept["waiting"].value == []
+
+    run(work())
+
+
+def test_a_roll_not_answered_stops_nothing_and_is_recorded_once() -> None:
+    async def work() -> None:
+        rig = TradeRig(Recorder("oanda"))
+        book = Book(rig)
+        await rig.started()
+        await placed(rig, ONE)
+        await polled(rig)
+        book.lost["ReportValueDateRoll"] = every
+        rig.venue.roll()
+        await polled(rig)
+        await placed(rig, TWO)
+        await polled(rig)
+        assert book.fills() == [ONE, TWO]
+        book.lost.clear()
+        await polled(rig)
+        await polled(rig)
+        rolled = [
+            r for r in book.recorded["ReportValueDateRoll"]
+            if r.idempotency_key.startswith("roll:")
+        ]  # fmt: skip
+        assert len(rolled) == 1
+
+    run(work())
+
+
+# ── What must hold ──────────────────────────────────────────────────────────
+
+
+def test_a_fills_id_is_oandas_own_under_the_accounts_prefix() -> None:
+    """The book finds an old fill by its ID under a new key: another ID, or
+    another source of it, would book every old fill again."""
+    recorder = Recorder("oanda")
+
+    async def work() -> None:
+        rig = TradeRig(recorder)
+        Book(rig)
+        await rig.started()
+        await placed(rig, ONE)
+        rig.venue.in_the_app("EUR_USD", Decimal(2000))
+        await polled(rig)
+        filled = [t["id"] for t in rig.venue.transactions() if t["type"] == "ORDER_FILL"]
+        sent = recorder.on("ReportExecution")
+        assert [p.venue_execution_id for p in sent] == [f"{ACCOUNT}:{i}" for i in filled[-2:]]
+        assert {p.execution_id_source for p in sent} == {ops.EXECUTION_ID_SOURCE_VENUE}
+        final = ops.FINALITY_LEVEL_FINAL
+        assert [p.idempotency_key for p in sent] == [
+            f"fill:{final}:{p.venue_execution_id}" for p in sent
+        ]
+
+    run(work())
+
+
+def test_an_0_11_1_folder_with_a_fill_and_a_roll_waiting_is_read_as_it_is(
+    tmp_path: Path,
+) -> None:
+    dates: dict[str, Any] = {"read": lambda _: not_held()}
+
+    async def work() -> None:
+        rig = TradeRig(Recorder("oanda"), storage=tmp_path, dates=lambda p: dates["read"](p))
+        book = Book(rig)
+        await rig.started()
+        await placed(rig, ONE)
+        await polled(rig)
+        assert [f["type"] for f in rig.kept["waiting"].value] == ["ORDER_FILL"]
+        asked = tmp_path / "state" / "asked.json"
+        if asked.exists():
+            asked.unlink()
+        dates["read"] = spot_of
+        await restarted(rig, placement(ONE, state=ops.PLACEMENT_STATE_SENT))
+        await polled(rig)
+        assert book.fills() == [ONE] and rig.kept["waiting"].value == []
+
+    run(work())

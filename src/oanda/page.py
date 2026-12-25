@@ -232,7 +232,8 @@ async def _lake_connection(request: meridian.Request) -> records.LakeConnectionR
     """Connection's own record (`read_connection`), the SDK's sections for
     connectivity added to it (`connection_pages`): the data role's, and
     OANDA's nuance for trading -- where a switch of account turned trading
-    off, and the fills waiting for a value date."""
+    off, the fills waiting for a value date, and the reports the book has
+    not answered or has refused."""
     held = _now()
     read: records.LakeConnectionRead = connection_read(held.lake, _credentials(), _data_mode())
     current = held.connections.current
@@ -243,6 +244,12 @@ async def _lake_connection(request: meridian.Request) -> records.LakeConnectionR
         if current is None or current.trading
         else _turned_off(connection_id=current.connection_id),
         waiting_for_a_value_date=shown.waiting if shown else 0,
+        reports_unanswered=shown.unanswered if shown else 0,
+        reports_unanswered_since=shown.unanswered_since if shown else "",
+        reports_unanswered_why=shown.unanswered_why if shown else "",
+        reports_full=bool(shown and shown.full),
+        reports_refused=shown.refused if shown else 0,
+        reports_refused_last=shown.refused_last if shown else "",
     )
 
 

@@ -214,8 +214,6 @@ is rejected `unsupported`, nothing sent.
 
 **Known limits of trading. Use practice accounts only:**
 
-- A fill the book recorded but whose answer was lost blocks the account: no
-  later fill, cancel or financing on it is reported, also after a restart.
 - An order's end whose report fails is not reported again, so the book shows
   the order as working.
 - A cancel OANDA does not answer is not asked again until a restart. A

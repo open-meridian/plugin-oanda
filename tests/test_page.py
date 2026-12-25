@@ -18,6 +18,7 @@ from oanda.lake import Lake
 from oanda.linking import Links
 from oanda.pairs import PairMap
 from oanda.settings import ENVIRONMENT, config_from
+from oanda.trading import Shown
 
 from rigs import ACCOUNT, EUR, CustodyRig, TradeRig, deliver, delivered, instrument_of, want
 
@@ -252,3 +253,19 @@ def test_connection_draws_both_roles_sections_and_each_sessions_latency() -> Non
         "session_latency"
     ]
     assert session["session"] == "orders"
+
+
+def test_connection_shows_the_reports_not_answered_and_those_refused() -> None:
+    client, _, _ = held()
+    trader = page._now().trader
+    assert trader is not None
+    trader.shown = Shown(
+        unanswered=2,
+        unanswered_since="2026-10-13T15:00:00+00:00",
+        unanswered_why="ReportExecution: timeout",
+        refused=1,
+        refused_last="PLC-1: fill 101-001-0000000-001:18: refused",
+    )
+    shown = client.get("/", "admin", tab="trading").body
+    assert "2 reports are not answered by the book" in shown and "2026-10-13T15:00" in shown
+    assert "1 report was refused by the book for good" in shown and "PLC-1: fill" in shown

@@ -45,7 +45,8 @@ OANDA as a partner: it is a vendor whose published API the plugin uses.
   (`choose_account`, approved 2026-10-14), or the one `account_id` names --
   and whether trading is enabled on it; `pairs.py` the pair map; `raw.py`
   the raw records; `archive.py` moves them past their windows; `kept.py` the
-  small state files a restart reads again.
+  small state files a restart reads again; `asked.py` the reports the book
+  has not answered, each sent again as the same request, and those refused.
 - **A pair is not an instrument** (ruled 2026-10-13, Q6). An FX order is an
   order in the base currency's cash instrument, its limit or stop price in
   the quote currency, and from contract v23 it names the quote currency's

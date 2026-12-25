@@ -74,6 +74,16 @@ known only then. Stopped -- its sidecar lost, or deposed -- it forgets what
 it held of the book (`on_stop`), and admitted again reads its files and the
 book afresh.
 
+**A report the book does not answer** (`asked.py`). A fill is kept in the
+terms of its request before it is first sent, and sent again as the same
+request under the same key until the book answers, after a restart too.
+Meanwhile its own order's later transactions wait behind it, in OANDA's
+order, and every other order goes on. IDEMPOTENCY_CONFLICT on its key is the
+book holding it. One refused for good is set aside, logged and shown on
+Connection. A value-date roll not answered waits the same way, its pair's
+later rolls behind it. At most `KEPT_MOST` wait: past that, the account's
+later transactions are left at OANDA, unread, until some are answered.
+
 **The value-date roll** (contract v23, W11.25; the spot-FX plugin's Q3,
 ruled 2026-10-13). A fill moves the book's two cash positions pending to the
 value date the date read gives. OANDA never settles a spot position: at each
@@ -170,17 +180,19 @@ import logging
 import time as clock
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, TypeVar
 
 import meridian
+from meridian.client import READ_DEADLINE
 from meridian.operations import as_decimal
 from meridian.plugin.v1 import operations_pb2 as ops
 from meridian.roles import connectivity
 
 from . import moments
+from .asked import HELD, REFUSED, WAITS, Asked, outcome_of, said
 from .connection import Connection
 from .declared import seen_in_fill
 from .kept import Kept, file_in
@@ -203,6 +215,15 @@ PLACEMENT_TYPES: tuple[int, ...] = (ops.PLACEMENT_TYPE_DMA,)
 
 POLL_SECONDS = 5
 SYNTHETIC_POLL_SECONDS = 1
+
+#: The seconds a report is given to be answered, and how many may go without
+#: an answer before a read or a retry leaves the rest to the next poll.
+BOOK_SECONDS = 10.0
+UNHEARD_MOST = 3
+#: The most reports kept to be sent again before no more transactions are read.
+KEPT_MOST = 500
+#: How often the book is read again for a placement a waiting fill names.
+LOOK_AGAIN = timedelta(seconds=60)
 
 #: The source an identifier OANDA names is stated under.
 SOURCE = "oanda"
@@ -327,6 +348,22 @@ def basis_of(basis: ops.DateBasis) -> meridian.DateBasis:
     )
 
 
+def _basis_kept(basis: ops.DateBasis) -> Json:
+    rule = basis.rule
+    return {
+        "rule": [int(rule.kind), rule.subject, rule.version],
+        "calendars": [[c.calendar_id, c.version] for c in basis.calendars],
+    }
+
+
+def _basis_again(kept: Json) -> meridian.DateBasis:
+    kind, subject, version = kept["rule"]
+    return meridian.DateBasis(
+        rule=meridian.DateRuleRef(kind=kind, subject=subject, version=version),
+        calendars=[ops.CalendarRef(calendar_id=c, version=v) for c, v in kept["calendars"]],
+    )
+
+
 @dataclass
 class Worked:
     """A placement OANDA holds an order for, as this plugin works it."""
@@ -371,6 +408,15 @@ class Shown:
     waiting: int = 0
     last_poll: datetime | None = None
     error: str = ""
+    #: The reports the book has not answered, since when, and why the oldest.
+    unanswered: int = 0
+    unanswered_since: str = ""
+    unanswered_why: str = ""
+    #: Whether as many are kept as may be, the later transactions unread.
+    full: bool = False
+    #: The reports the book refused for good, and the latest in words.
+    refused: int = 0
+    refused_last: str = ""
 
 
 class Trader(connectivity.Role):
@@ -431,6 +477,13 @@ class Trader(connectivity.Role):
         self._said: set[str] = set()
         # The date read's last answer that gave no date, for the log.
         self._last_outcome = ""
+        # The reports given no answer in this read or retry; when each kept
+        # one was last tried, in turns; and when the book was last read for
+        # the placement a waiting fill names.
+        self._unheard = 0
+        self._turns = 0
+        self._tried: dict[str, int] = {}
+        self._looked: dict[str, datetime] = {}
         # The currencies reported missing in this process.
         self._missing: set[str] = set()
         # The account's currency, in which OANDA states fees, financing and
@@ -457,6 +510,8 @@ class Trader(connectivity.Role):
         self._trades = Kept(file_in(storage, "trades.json"), {})
         # Fills waiting for their value date, as OANDA stated them.
         self._waiting = Kept(file_in(storage, "waiting.json"), [])
+        # The reports the book has not answered, and those it refused.
+        self._asked = Asked(file_in(storage, "asked.json"))
         # The value-date roll's state (contract v23): by pair, the pending
         # dates its fills and rolls left in the book and OANDA's latest roll;
         # the venue-originated fills and their trades' charges; the charges
@@ -475,6 +530,8 @@ class Trader(connectivity.Role):
         self.outside.clear()
         self.instructions.clear()
         self.published.clear()
+        self._tried.clear()
+        self._looked.clear()
         self.watermark = None
         await super().on_stop()
 
@@ -566,25 +623,9 @@ class Trader(connectivity.Role):
             order = order if order is not None else await self._order_of(placement)
             if order is None:
                 return
-            worked = await self._worked(placement, order)
+            worked = await self._work_again(placement, order, executions)
             if worked is None:
                 return
-            ids = list(placement.venue_order_ids)
-            if placement.venue_order_id and placement.venue_order_id not in ids:
-                ids.append(placement.venue_order_id)
-            worked.order_ids = ids
-            worked.acknowledged = bool(ids)
-            worked.unanswered = not ids
-            for execution in executions:
-                if (
-                    execution.placement_id == placement.placement_id
-                    and not execution.supersedes
-                ):
-                    worked.executions[execution.venue_execution_id] = execution.execution_id
-                    worked.filled += as_decimal(execution.quantity)
-            self.working[placement.placement_id] = worked
-            self.decided.add(placement.placement_id)
-            log.info("working %s again: %s filled", placement.placement_id, worked.filled)
         if (
             state == ops.PLACEMENT_STATE_QUEUED
             and placement.placement_id not in self.decided
@@ -593,6 +634,60 @@ class Trader(connectivity.Role):
             await self.on_queued(placement, order)
         if worked is not None:
             await self._asked_to_change(placement, order, worked)
+
+    async def _work_again(
+        self,
+        placement: ops.Placement,
+        order: ops.Order,
+        executions: Sequence[ops.Execution],
+    ) -> Worked | None:
+        """A placement as the book holds it, worked in this process."""
+        worked = await self._worked(placement, order)
+        if worked is None:
+            return None
+        ids = list(placement.venue_order_ids)
+        if placement.venue_order_id and placement.venue_order_id not in ids:
+            ids.append(placement.venue_order_id)
+        worked.order_ids = ids
+        worked.acknowledged = bool(ids)
+        worked.unanswered = not ids
+        for execution in executions:
+            if execution.placement_id == placement.placement_id and not execution.supersedes:
+                worked.executions[execution.venue_execution_id] = execution.execution_id
+                worked.filled += as_decimal(execution.quantity)
+        self.working[placement.placement_id] = worked
+        self.decided.add(placement.placement_id)
+        log.info("working %s again: %s filled", placement.placement_id, worked.filled)
+        return worked
+
+    async def _in_book(
+        self, looked_for: str, named: Callable[[ops.Placement], bool]
+    ) -> tuple[ops.Placement, ops.Order, list[ops.Execution]] | None:
+        """This instance's placement `named`, read for through the whole book,
+        with its order and executions; for one thing at most each
+        `LOOK_AGAIN`."""
+        last = self._looked.get(looked_for)
+        if last is not None and self._now() - last < LOOK_AGAIN:
+            return None
+        found: tuple[ops.Placement, ops.Order] | None = None
+        executions: dict[str, ops.Execution] = {}
+        cursor = ""
+        while True:
+            listed = await self.list_orders(cursor=cursor)
+            for order in listed.orders:
+                for placement in order.placements:
+                    if placement.connectivity_instance_id == self.me and named(placement):
+                        found = (placement, order)
+                executions.update((e.execution_id, e) for e in order.executions)
+            executions.update((e.execution_id, e) for e in listed.executions)
+            cursor = listed.next_cursor
+            if not cursor:
+                break
+        if found is None:
+            self._looked[looked_for] = self._now()
+            return None
+        self._looked.pop(looked_for, None)
+        return (*found, list(executions.values()))
 
     async def _order_of(self, placement: ops.Placement) -> ops.Order | None:
         listed = await self.list_orders(account_id=placement.account_id)
@@ -1365,6 +1460,12 @@ class Trader(connectivity.Role):
             await self._take_transactions()
             await self._retry_waiting(connection)
             await self._retry_rolls()
+            rolls = self._rolling.value.get("waiting_rolls") or []
+            unanswered = [
+                each for each in (*self._asked.fills.values(), *rolls) if each.get("why")
+            ]
+            oldest = min(unanswered, key=lambda each: str(each["since"]), default={})
+            refused = self._asked.refused
             self.shown = Shown(
                 working=sum(1 for w in self.working.values() if not w.ended),
                 held=len(self.held),
@@ -1373,9 +1474,19 @@ class Trader(connectivity.Role):
                     for w in self.working.values()
                     if not w.ended and (w.unknown or w.unanswered)
                 ),
-                waiting=len(self._waiting.value)
-                + len(self._rolling.value.get("waiting_rolls") or []),
+                waiting=sum(
+                    1
+                    for each in self._waiting.value
+                    if str(each.get("id")) not in self._asked.fills and not self._behind(each)
+                )
+                + sum(1 for roll in rolls if not roll.get("why")),
                 last_poll=self._now(),
+                unanswered=len(unanswered),
+                unanswered_since=str(oldest.get("since") or ""),
+                unanswered_why=str(oldest.get("why") or ""),
+                full=self._full(),
+                refused=self._asked.refused_count,
+                refused_last=f"{refused[-1]['name']}: {refused[-1]['why']}" if refused else "",
             )
 
     async def _take_transactions(self) -> None:
@@ -1400,7 +1511,17 @@ class Trader(connectivity.Role):
             self.shown.error = str(failure)
             log.warning("transactions not read: %s", failure)
             return
+        self._unheard = 0
         for transaction in transactions:
+            if self._unheard >= UNHEARD_MOST:
+                return  # the book answers little now: the rest at the next read
+            if self._full():
+                self._once(
+                    "full",
+                    f"{account}: {KEPT_MOST} reports wait to be sent again; OANDA's later "
+                    "transactions are read once some are answered",
+                )
+                return
             await self.take(connection, transaction)
             self._cursor.value[account] = str(transaction.get("id") or since)
             self._cursor.save()
@@ -1408,10 +1529,20 @@ class Trader(connectivity.Role):
     async def take(self, connection: Connection, transaction: Json) -> None:
         """One transaction, as the stream or a read gave it."""
         kind = str(transaction.get("type") or "")
-        if kind == "ORDER_FILL":
-            await self._fill(connection, transaction)
-        elif kind == "ORDER_CANCEL":
-            await self._cancelled(connection, transaction)
+        if kind in ("ORDER_FILL", "ORDER_CANCEL"):
+            if any(each.get("id") == transaction.get("id") for each in self._waiting.value):
+                return  # kept before the cursor was: the process stopped between
+            if self._behind(transaction):
+                self._wait(transaction)
+            elif kind == "ORDER_CANCEL":
+                await self._cancelled(connection, transaction)
+            else:
+                try:
+                    await self._fill(connection, transaction)
+                except meridian.MeridianError as failed:
+                    # What it is reported with was not read: it waits alone.
+                    log.warning("fill %s waits: %s", transaction.get("id"), said(failed))
+                    self._wait(transaction)
         elif kind == "DAILY_FINANCING":
             await self._financing(connection, transaction)
         elif kind.endswith("_ORDER") and transaction.get("replacesOrderID"):
@@ -1426,6 +1557,57 @@ class Trader(connectivity.Role):
             if client_id and client_id in worked.client_ids():
                 return worked
         return None
+
+    def _full(self) -> bool:
+        rolls = self._rolling.value.get("waiting_rolls") or []
+        return len(self._waiting.value) + len(rolls) >= KEPT_MOST
+
+    def _order_named(self, transaction: Json) -> str:
+        """The order a transaction is of: the placement it was sent for, else
+        OANDA's own order."""
+        order_id = str(transaction.get("orderID") or "")
+        client = str(transaction.get("clientOrderID") or "")
+        worked = self._by_order(order_id, client)
+        if worked is not None:
+            return worked.placement_id
+        if client and placement_of_client(client) in self._sent:
+            return placement_of_client(client)
+        return order_id
+
+    def _behind(self, transaction: Json) -> bool:
+        """Whether an earlier transaction of the same order still waits."""
+        named, txn = self._order_named(transaction), _txn(str(transaction.get("id") or ""))
+        return any(
+            _txn(str(each.get("id") or "")) < txn and self._order_named(each) == named
+            for each in self._waiting.value
+        )
+
+    async def _told(
+        self, name: str, entry: Json, act: Callable[[], Awaitable[Any]]
+    ) -> tuple[str, Any]:
+        """A report sent, from the terms kept of it: what became of it, and
+        the book's answer where it gave one. Nothing is raised; why it waits
+        is noted on its entry."""
+        token = READ_DEADLINE.set(BOOK_SECONDS)
+        try:
+            return HELD, await act()
+        except Exception as failed:
+            outcome, why = outcome_of(failed, entry), said(failed)
+            if outcome == HELD:
+                log.warning("%s: held by the book already: %s", name, why)
+            elif outcome == REFUSED:
+                log.error("%s: refused by the book for good, set aside: %s", name, why)
+                self._asked.set_aside(name, why, self._now().isoformat(), entry)
+            else:
+                if not entry.get("why"):
+                    log.warning("%s: not answered, sent again each poll: %s", name, why)
+                if not isinstance(failed, meridian.CommandRefused):
+                    self._unheard += 1
+                entry["why"] = why
+                entry.setdefault("since", self._now().isoformat())
+            return outcome, None
+        finally:
+            READ_DEADLINE.reset(token)
 
     async def _fill(self, connection: Connection, fill: Json) -> None:
         worked = self._by_order(
@@ -1454,12 +1636,16 @@ class Trader(connectivity.Role):
         the latest rules and calendars held (`as_of_ns` zero), so a rule the
         deployment pulled after the moment answers the next ask; the moment
         chooses the trade date, and the answer's basis names the versions."""
-        settles = await self.compute_date(
-            spot=ops.SpotDateInputs(
-                pair_instrument_ids=[base_instrument, quote_instrument], at_ns=at_ns
-            ),
-            as_of_ns=0,
-        )
+        try:
+            settles = await self.compute_date(
+                spot=ops.SpotDateInputs(
+                    pair_instrument_ids=[base_instrument, quote_instrument], at_ns=at_ns
+                ),
+                as_of_ns=0,
+            )
+        except meridian.MeridianError as failed:
+            self._last_outcome = said(failed)
+            return None
         if settles.outcome == ops.DATE_OUTCOME_COMPUTED and settles.date:
             found: ops.ComputeDateResult = settles
             return found
@@ -1479,79 +1665,176 @@ class Trader(connectivity.Role):
             self.plugin.note_not_carried(scheme, name)
         return fees
 
-    async def _report_fill(
-        self, connection: Connection, worked: Worked, fill: Json, retried: bool = False
-    ) -> bool:
-        """A fill reported, or kept waiting for its value date; True where it
-        was reported."""
+    def _ask_for(
+        self, connection: Connection, fill: Json, settles: ops.ComputeDateResult, terms: Json
+    ) -> Json:
+        """The terms a fill's request is made from, kept before it is sent."""
         transaction_id = str(fill.get("id") or "")
-        venue_id = execution_id(connection.account_id, transaction_id)
-        if venue_id in worked.executions:
-            return True
         units, price, at_ns = self._terms(fill)
-        if units == 0 or price is None:
-            log.warning(
-                "%s: a fill states no units or price: %s", worked.placement_id, transaction_id
-            )
-            return True
-        settles = await self._value_date(worked.base_instrument, worked.quote_instrument, at_ns)
-        if settles is None:
-            if not retried:
-                self._wait(fill)
-            self._once(
-                f"wait:{transaction_id}",
-                f"{worked.placement_id}: no value date yet for fill {venue_id} "
-                f"({self._last_outcome}); asked again each poll, never guessed",
-            )
-            return False
         raw = self._keep(connection, [call(STREAMED, fill, transaction_id)], "fill")
-        if self.latency is not None and not retried:
-            # OANDA's time of the fill to its reading here (contract v27).
-            delay = moments.of(self._now()) - at_ns
-            if delay > 0:
-                self.latency.fill_delay(SESSION, delay)
-        done = await self.report_execution(
-            placement_id=worked.placement_id,
-            venue_account_code=worked.code,
-            venue_execution_id=venue_id,
+        fees = [
+            [int(fee.kind or 0), f"{fee.amount.amount:f}", fee.amount.currency_code]
+            for fee in self._fees(fill)
+        ]
+        entry: Json = {
+            "execution": execution_id(connection.account_id, transaction_id),
+            "txn": transaction_id,
+            "units": f"{units:f}",
+            "price": f"{price:f}",
+            "at_ns": at_ns,
+            "date": settles.date,
+            "basis": _basis_kept(settles.basis),
+            "fees": fees,
+            "raw": raw.key,
+            "since": self._now().isoformat(),
+            **terms,
+        }
+        self._asked.fills[transaction_id] = entry
+        self._asked.save()
+        return entry
+
+    async def _send_fill(self, entry: Json) -> Any:
+        """A fill's request, made from its kept terms alone: the same however
+        often it is sent."""
+        units, at_ns = Decimal(entry["units"]), int(entry["at_ns"])
+        on: dict[str, Any] = {"placement_id": entry["placement"]}
+        if not entry["placement"]:
+            on = {
+                "instrument_id": entry["base"],
+                "side": BUY if units > 0 else SELL,
+                "venue_order_id": entry["order"],
+                "venue_client_order_id": entry["client"],
+            }
+        return await self.report_execution(
+            **on,
+            venue_account_code=entry["code"],
+            venue_execution_id=entry["execution"],
             execution_id_source=ops.EXECUTION_ID_SOURCE_VENUE,
             kind=ops.EXECUTION_KIND_VENUE_REPORTED,
             source=ops.EXECUTION_SOURCE_PRIMARY,
             quantity=abs(units),
-            price=meridian.Money(price, worked.quote),
+            price=meridian.Money(Decimal(entry["price"]), entry["currency"]),
             trade_time_ns=at_ns,
             trade_date=moments.trading_day(at_ns).isoformat(),
             finality=meridian.Finality(level=ops.FINALITY_LEVEL_FINAL, at_ns=at_ns),
-            computed_settlement_date=settles.date,
-            settlement_date_basis=basis_of(settles.basis),
-            fees=self._fees(fill),
-            raw_record=raw,
-            idempotency_key=f"fill:{ops.FINALITY_LEVEL_FINAL}:{venue_id}",
+            computed_settlement_date=entry["date"],
+            settlement_date_basis=_basis_again(entry["basis"]),
+            fees=[
+                meridian.Fee(kind=kind or None, amount=meridian.Money(Decimal(amount), code))
+                for kind, amount, code in entry["fees"]
+            ],
+            raw_record=self.plugin.raw_record(entry["raw"]),
+            idempotency_key=f"fill:{ops.FINALITY_LEVEL_FINAL}:{entry['execution']}",
         )
-        execution = getattr(done, "execution", None)
-        worked.executions[venue_id] = str(getattr(execution, "execution_id", "") or "")
-        worked.filled += abs(units)
-        if worked.filled >= worked.quantity:
-            worked.ended = "filled"
+
+    async def _book_fill(
+        self, connection: Connection, fill: Json, entry: Json, retried: bool
+    ) -> bool:
+        """A fill sent from its kept terms, and once the book holds it, what
+        follows from it; kept waiting where it is not answered. True where it
+        is done with."""
+        name = f"{entry['placement'] or entry['order']}: fill {entry['execution']}"
+        worked = self.working.get(entry["placement"])
+        outcome, done = HELD, None
+        if worked is None or entry["execution"] not in worked.executions:
+            outcome, done = await self._told(name, entry, lambda: self._send_fill(entry))
+        if outcome == WAITS:
+            self._asked.save()
+            if not retried:
+                self._wait(fill)
+            return False
+        if outcome == REFUSED:
+            held = self._rolling.value.get("held_charges", {}).pop(_opened(fill), [])
+            if held:
+                log.error("%s: its trade's financing is not charged either: %s", name, held)
+                self._rolling.save()
+        elif entry["placement"]:
+            await self._own_booked(connection, worked, fill, entry, done)
+        else:
+            await self._outside_booked(connection, fill, entry, done)
+        self._asked.fills.pop(entry["txn"], None)
+        self._asked.save()
+        return True
+
+    async def _report_fill(
+        self, connection: Connection, worked: Worked | None, fill: Json, retried: bool = False
+    ) -> bool:
+        """A fill of a placement's order reported, or kept waiting for its
+        value date or the book's answer; True where it is done with."""
+        transaction_id = str(fill.get("id") or "")
+        entry = self._asked.fills.get(transaction_id)
+        if entry is None:
+            if worked is None:
+                return False
+            venue_id = execution_id(connection.account_id, transaction_id)
+            units, price, at_ns = self._terms(fill)
+            if units == 0 or price is None:
+                log.warning(
+                    "%s: a fill states no units or price: %s",
+                    worked.placement_id,
+                    transaction_id,
+                )
+                return True
+            settles = await self._value_date(
+                worked.base_instrument, worked.quote_instrument, at_ns
+            )
+            if settles is None:
+                if not retried:
+                    self._wait(fill)
+                self._once(
+                    f"wait:{transaction_id}",
+                    f"{worked.placement_id}: no value date yet for fill {venue_id} "
+                    f"({self._last_outcome}); asked again each poll, never guessed",
+                )
+                return False
+            if self.latency is not None and not retried:
+                # OANDA's time of the fill to its reading here (contract v27).
+                delay = moments.of(self._now()) - at_ns
+                if delay > 0:
+                    self.latency.fill_delay(SESSION, delay)
+            terms = {
+                "placement": worked.placement_id,
+                "order": str(fill.get("orderID") or ""),
+                "code": worked.code,
+                "pair": worked.pair,
+                "base": worked.base_instrument,
+                "quote": worked.quote_instrument,
+                "currency": worked.quote,
+            }
+            entry = self._ask_for(connection, fill, settles, terms)
+        return await self._book_fill(connection, fill, entry, retried)
+
+    async def _own_booked(
+        self, connection: Connection, worked: Worked | None, fill: Json, entry: Json, done: Any
+    ) -> None:
+        """What follows from a placement's fill the book holds."""
+        if worked is not None and entry["execution"] not in worked.executions:
+            execution = getattr(done, "execution", None)
+            worked.executions[entry["execution"]] = str(
+                getattr(execution, "execution_id", "") or ""
+            )
+            worked.filled += abs(Decimal(entry["units"]))
+            if worked.filled >= worked.quantity:
+                worked.ended = "filled"
         pair_key = self._booked_pair(
-            worked.code, worked.pair, worked.base_instrument, worked.quote_instrument
+            entry["code"], entry["pair"], entry["base"], entry["quote"]
         )
         charge_ids: list[str] = []
         opened = _opened(fill)
         if opened:
-            self._trades.value.setdefault("trades", {})[opened] = worked.placement_id
+            self._trades.value.setdefault("trades", {})[opened] = entry["placement"]
             self._trades.save()
             charge_ids = await self._charge_held(connection, opened)
-        await self._closing_charges(connection, fill, transaction_id, at_ns, raw)
+        raw = self.plugin.raw_record(entry["raw"])
+        await self._closing_charges(connection, fill, entry["txn"], int(entry["at_ns"]), raw)
         # A fill booked after OANDA rolled its pair: caught up (W11.25).
         await self._catch_up(
             pair_key,
-            settles.date,
-            transaction_id,
+            entry["date"],
+            entry["txn"],
             charge_ids,
-            f"catch-up:{worked.code}:{transaction_id}",
+            f"catch-up:{entry['code']}:{entry['txn']}",
         )
-        return True
 
     def _terms(self, fill: Json) -> tuple[Decimal, Decimal | None, int]:
         """A fill's units (signed as OANDA signs them), price and moment."""
@@ -1602,6 +1885,9 @@ class Trader(connectivity.Role):
         transaction_id = str(fill.get("id") or "")
         order_id = str(fill.get("orderID") or "")
         venue_id = execution_id(connection.account_id, transaction_id)
+        entry = self._asked.fills.get(transaction_id)
+        if entry is not None:
+            return await self._book_fill(connection, fill, entry, retried)
         held = self._originals.get(order_id)
         if held is not None and held.get("execution") == venue_id:
             return True
@@ -1643,53 +1929,58 @@ class Trader(connectivity.Role):
                 f"({self._last_outcome}); asked again each poll, never guessed",
             )
             return False
-        raw = self._keep(connection, [call(STREAMED, fill, transaction_id)], "fill")
-        client = str(fill.get("clientOrderID") or "")
-        await self.report_execution(
-            venue_account_code=connection.code,
-            instrument_id=base_instrument,
-            side=BUY if units > 0 else SELL,
-            venue_order_id=order_id,
-            venue_client_order_id=client,
-            venue_execution_id=venue_id,
-            execution_id_source=ops.EXECUTION_ID_SOURCE_VENUE,
-            kind=ops.EXECUTION_KIND_VENUE_REPORTED,
-            source=ops.EXECUTION_SOURCE_PRIMARY,
-            quantity=abs(units),
-            price=meridian.Money(price, pair.quote),
-            trade_time_ns=at_ns,
-            trade_date=moments.trading_day(at_ns).isoformat(),
-            finality=meridian.Finality(level=ops.FINALITY_LEVEL_FINAL, at_ns=at_ns),
-            computed_settlement_date=settles.date,
-            settlement_date_basis=basis_of(settles.basis),
-            fees=self._fees(fill),
-            raw_record=raw,
-            idempotency_key=f"fill:{ops.FINALITY_LEVEL_FINAL}:{venue_id}",
-        )
-        opened = _opened(fill)
-        self._originals[order_id] = {
+        terms = {
+            "placement": "",
+            "order": order_id,
+            "client": str(fill.get("clientOrderID") or ""),
             "code": connection.code,
             "pair": name,
             "base": base_instrument,
             "quote": quote_instrument,
-            "value_date": settles.date,
-            "txn": transaction_id,
-            "execution": venue_id,
+            "currency": pair.quote,
+        }
+        entry = self._ask_for(connection, fill, settles, terms)
+        return await self._book_fill(connection, fill, entry, retried)
+
+    async def _outside_booked(
+        self, connection: Connection, fill: Json, entry: Json, done: Any
+    ) -> None:
+        """What follows from a fill on no placement the book holds."""
+        order_id, opened = entry["order"], _opened(fill)
+        known = self._originals.get(order_id)
+        again = known is not None and known.get("execution") == entry["execution"]
+        self._originals[order_id] = {
+            "code": entry["code"],
+            "pair": entry["pair"],
+            "base": entry["base"],
+            "quote": entry["quote"],
+            "value_date": entry["date"],
+            "txn": entry["txn"],
+            "execution": entry["execution"],
             "trade": opened,
-            "charges": [],
-            "adopted": "",
+            "charges": known["charges"] if known is not None and again else [],
+            "adopted": known["adopted"] if known is not None and again else "",
         }
         self._rolling.save()
         log.info(
             "%s: OANDA filled an order no placement names (%s), taken outside the platform: "
             "reported on no placement, for its ems to accept or answer DK",
-            connection.code,
+            entry["code"],
             order_id,
         )
         if opened:
             await self._charge_held(connection, opened)
-        await self._closing_charges(connection, fill, transaction_id, at_ns, raw)
-        return True
+        raw = self.plugin.raw_record(entry["raw"])
+        await self._closing_charges(connection, fill, entry["txn"], int(entry["at_ns"]), raw)
+        if done is None or entry.get("why"):
+            # Booked before its answer was heard, so its ems may have
+            # accepted it already, on a placement heard and passed over.
+            made = await self._in_book(
+                f"accept:{order_id}",
+                lambda p: order_id in (p.venue_order_id, *p.venue_order_ids),
+            )
+            if made is not None:
+                await self._adopt(made[0])
 
     def _originated_trade(self, trade_id: str) -> Json | None:
         for held in self._originals.values():
@@ -1947,49 +2238,78 @@ class Trader(connectivity.Role):
         catching_up = bool(entry.get("from"))
         if held is None or not (catching_up or held.get("dates")):
             return True
-        if waiting and not retried:
-            # An earlier roll waits for its date: this one follows it.
+        if not retried and any(each["pair_key"] == entry["pair_key"] for each in waiting):
+            # An earlier roll of the pair waits: this one follows it.
             waiting.append(entry)
             self._rolling.save()
             return False
         at_ns = int(entry["at_ns"])
-        answer = await self._value_date(str(held["base"]), str(held["quote"]), at_ns)
-        if answer is None:
-            if not retried:
-                waiting.append(entry)
-                self._rolling.save()
-            self._once(
-                f"roll:{entry['txn']}:{entry['pair_key']}:{entry.get('from', '')}",
-                f"{held['code']}: no value date yet for OANDA's roll of {held['pair']} at "
-                f"{moments.rfc3339(at_ns)} ({self._last_outcome}); asked again each poll, "
-                "never guessed",
-            )
-            return False
-        to = answer.date
         dates = set(held["dates"])
+        asked = entry.get("asked")
+        if asked is None:
+            answer = await self._value_date(str(held["base"]), str(held["quote"]), at_ns)
+            if answer is None:
+                if not retried:
+                    waiting.append(entry)
+                    self._rolling.save()
+                self._once(
+                    f"roll:{entry['txn']}:{entry['pair_key']}:{entry.get('from', '')}",
+                    f"{held['code']}: no value date yet for OANDA's roll of {held['pair']} at "
+                    f"{moments.rfc3339(at_ns)} ({self._last_outcome}); asked again each poll, "
+                    "never guessed",
+                )
+                return False
+            to = answer.date
+            if catching_up:
+                froms = [str(entry["from"])] if str(entry["from"]) < to else []
+            else:
+                # Lines on a date the roll's trading day has reached are not
+                # pending any more: OANDA held no trade there to roll.
+                day = moments.trading_day(at_ns).isoformat()
+                froms = sorted(d for d in dates if day < d < to)
+            asked = {
+                "to": to,
+                "froms": froms,
+                "basis": _basis_kept(answer.basis),
+                "charge_ids": list(entry["charge_ids"]),
+            }
+        to, froms = asked["to"], asked["froms"]
+        for n, from_date in enumerate(froms):
+            ids = asked["charge_ids"] if n == len(froms) - 1 else []
+            outcome, _ = await self._told(
+                f"{held['code']}: OANDA's roll {entry['txn']} of {held['pair']}",
+                entry,
+                lambda from_date=from_date, ids=ids: self.report_value_date_roll(  # type: ignore[misc]
+                    venue_account_code=str(held["code"]),
+                    pair_instrument_ids=[str(held["base"]), str(held["quote"])],
+                    from_value_date=from_date,
+                    to_value_date=to,
+                    value_date_basis=_basis_again(asked["basis"]),
+                    rolled_at_ns=at_ns,
+                    charge_ids=ids,
+                    raw_record=self.plugin.raw_record(str(entry["raw"])),
+                    idempotency_key=str(
+                        entry.get("key") or f"roll:{held['code']}:{entry['txn']}:{held['pair']}"
+                    )
+                    + f":{from_date}",
+                ),
+            )
+            if outcome == WAITS:
+                # Sent again as it was: the dates before it are answered from
+                # the book under their own keys.
+                entry["asked"] = asked
+                if not retried:
+                    waiting.append(entry)
+                self._rolling.save()
+                return False
+            if outcome == REFUSED:
+                self._asked.save()
         if catching_up:
-            froms = [str(entry["from"])] if str(entry["from"]) < to else []
             dates.add(to if froms else str(entry["from"]))
         else:
-            # Lines on a date the roll's trading day has reached are not
-            # pending any more: OANDA held no trade there to roll.
             day = moments.trading_day(at_ns).isoformat()
-            froms = sorted(d for d in dates if day < d < to)
-            dates = {d for d in dates if d >= to} | ({to} if froms else set())
-        for n, from_date in enumerate(froms):
-            await self.report_value_date_roll(
-                venue_account_code=str(held["code"]),
-                pair_instrument_ids=[str(held["base"]), str(held["quote"])],
-                from_value_date=from_date,
-                to_value_date=to,
-                value_date_basis=basis_of(answer.basis),
-                rolled_at_ns=at_ns,
-                charge_ids=list(entry["charge_ids"]) if n == len(froms) - 1 else [],
-                raw_record=self.plugin.raw_record(str(entry["raw"])),
-                idempotency_key=str(
-                    entry.get("key") or f"roll:{held['code']}:{entry['txn']}:{held['pair']}"
-                )
-                + f":{from_date}",
+            dates = {d for d in dates if d >= to or (froms and d > max(froms))} | (
+                {to} if froms else set()
             )
         held["dates"] = sorted(dates)
         self._rolling.save()
@@ -2000,31 +2320,73 @@ class Trader(connectivity.Role):
         if not waiting:
             return
         kept: list[Json] = []
+        self._unheard = 0
         for entry in waiting:
-            if kept or not await self._roll(entry, retried=True):
+            follows = any(each["pair_key"] == entry["pair_key"] for each in kept)
+            if (
+                follows
+                or self._unheard >= UNHEARD_MOST
+                or not await self._roll(entry, retried=True)
+            ):
                 kept.append(entry)
         self._rolling.value["waiting_rolls"] = kept
         self._rolling.save()
 
     async def _retry_waiting(self, connection: Connection) -> None:
-        held = list(self._waiting.value)
-        if not held:
-            return
-        kept: list[Json] = []
-        for fill in held:
-            worked = self._by_order(
-                str(fill.get("orderID") or ""), str(fill.get("clientOrderID") or "")
+        """What waits tried again, the least lately tried first, each order's
+        in OANDA's order, as far as the book answers."""
+        self._unheard = 0
+        seen: set[str] = set()
+        while self._unheard < UNHEARD_MOST:
+            turn = next(
+                (
+                    each
+                    for each in sorted(
+                        self._waiting.value,
+                        key=lambda each: self._tried.get(str(each.get("id")), 0),
+                    )
+                    if str(each.get("id")) not in seen and not self._behind(each)
+                ),
+                None,
             )
-            if worked is None:
-                client = str(fill.get("clientOrderID") or "")
-                mine = bool(client) and placement_of_client(client) in self._sent
-                if mine or not await self._originated(connection, fill, retried=True):
-                    kept.append(fill)
+            if turn is None:
+                return
+            transaction_id = str(turn.get("id"))
+            seen.add(transaction_id)
+            self._turns += 1
+            self._tried[transaction_id] = self._turns
+            try:
+                done = await self._again(connection, turn)
+            except meridian.MeridianError as failed:
+                log.warning("transaction %s waits: %s", transaction_id, said(failed))
                 continue
-            if not await self._report_fill(connection, worked, fill, retried=True):
-                kept.append(fill)
-        self._waiting.value = kept
-        self._waiting.save()
+            if done:
+                self._tried.pop(transaction_id, None)
+                self._waiting.value = [w for w in self._waiting.value if w is not turn]
+                self._waiting.save()
+
+    async def _again(self, connection: Connection, transaction: Json) -> bool:
+        """One waiting transaction tried again; True where it is done with."""
+        if str(transaction.get("accountID") or connection.account_id) != connection.account_id:
+            return False  # another account's, in use before: taken on its return
+        if transaction.get("type") == "ORDER_CANCEL":
+            await self._cancelled(connection, transaction)
+            return True
+        client = str(transaction.get("clientOrderID") or "")
+        worked = self._by_order(str(transaction.get("orderID") or ""), client)
+        pid = placement_of_client(client) if client else ""
+        if worked is None and not (pid and pid in self._sent):
+            return await self._originated(connection, transaction, retried=True)
+        if worked is None and str(transaction.get("id")) not in self._asked.fills:
+            # Its own order, ended in the book, so not worked again on start.
+            found = await self._in_book(pid, lambda p: p.placement_id == pid)
+            if found is not None:
+                worked = await self._work_again(*found)
+                state = found[0].status.state
+                working = (ops.PLACEMENT_STATE_SENT, ops.PLACEMENT_STATE_WORKING)
+                if worked is not None and state not in working:
+                    worked.ended = "ended in the book"
+        return await self._report_fill(connection, worked, transaction, retried=True)
 
     async def _cancelled(self, connection: Connection, cancel: Json) -> None:
         worked = self._by_order(str(cancel.get("orderID") or ""), "")

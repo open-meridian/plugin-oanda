@@ -66,6 +66,14 @@ or save the Environment again if Connections says it was saved as a value
 this version no longer offers (`practice`, from before 0.5.0). Until then
 agents may not place orders on it.
 
+## Reports not answered, or refused
+
+Connection says how many fills or rolls the deployment has not
+answered, since when and why. Each is sent again as it was, and recorded
+once; meanwhile only what follows from it waits. At 500 waiting, OANDA's
+later transactions are read once some are answered. A report refused for
+good is not in the book: the notice names it by OANDA's transaction.
+
 ## A want declined
 
 On Datasets, a subject is declined "not covered" where no currency pair
