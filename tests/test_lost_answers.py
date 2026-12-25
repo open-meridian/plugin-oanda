@@ -371,7 +371,7 @@ def test_a_changes_answer_never_overtakes_its_orders_fill() -> None:
         rig = TradeRig(recorder)
         book = Book(rig)
         await rig.started()
-        size = f"{synthetic.WORKS}"
+        size = f"{synthetic.WORKS + 3000}"  # what is left of it works too
         await placed(rig, ONE, quantity=size)
         (order,) = rig.venue.orders()
         rig.venue._add(
@@ -971,3 +971,73 @@ def test_a_changes_answer_not_answered_is_sent_again_unchanged() -> None:
     told = [p for p in recorder.on("ReportPlacement") if p.event == replaced]
     assert len(told) > 2 and len({p.SerializeToString(deterministic=True) for p in told}) == 1
     assert told[0].idempotency_key
+
+
+# ── A replacement's quantity ────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("how", ["unanswered", "no value date", "refused", "restarted"])
+def test_a_replacement_leaves_out_what_is_filled_and_not_in_the_book(how: str) -> None:
+    dates: dict[str, Any] = {"read": spot_of}
+
+    async def work() -> None:
+        rig = TradeRig(Recorder("oanda"), dates=lambda p: dates["read"](p))
+        book = Book(rig)
+        await rig.started()
+        await placed(rig, ONE, quantity="1003000")
+        partly_filled(rig)
+        if how == "no value date":
+            dates["read"] = lambda _: not_held()
+        elif how == "refused":
+            book.refused["ReportExecution"] = (every, SOURCE_CHANGED)
+        else:
+            book.lost["ReportExecution"] = every
+        asked = replacing(rig)
+        if how == "restarted":
+            await polled(rig)
+            await restarted(rig, asked)
+        else:
+            rig.holds(asked)
+            await rig.hear(asked)
+        _, new = rig.venue.orders()
+        assert Decimal(new["units"]) == 1_000_000
+
+    run(work())
+
+
+@pytest.mark.parametrize("how", ["unread", "no units"])
+def test_a_replace_waits_while_what_is_filled_is_not_known(
+    how: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dates: dict[str, Any] = {"read": spot_of}
+
+    async def work() -> None:
+        rig = TradeRig(Recorder("oanda"), dates=lambda p: dates["read"](p))
+        book = Book(rig)
+        await rig.started()
+        await placed(rig, ONE, quantity="1003000")
+        if how == "unread":
+            monkeypatch.setattr(trading, "KEPT_MOST", 1)
+            book.lost["ReportExecution"] = every
+            rig.venue.in_the_app("EUR_USD", Decimal(2000))
+            partly_filled(rig)
+        else:
+            book.lost["ReportExecution"] = every
+            partly_filled(rig)
+            partly_filled(rig, None)
+        await polled(rig)
+        asked = replacing(rig)
+        rig.holds(asked)
+        await rig.hear(asked)
+        await polled(rig)
+        assert sum(o["state"] == "PENDING" for o in rig.venue.orders()) == 1
+        assert not any(o.get("replacesOrderID") for o in rig.venue.orders())
+        assert rig.trader.shown.replaces_waiting == 1, "and says so"
+        book.lost.clear()
+        for _ in range(3):
+            await polled(rig)
+        new = [o for o in rig.venue.orders() if o["state"] == "PENDING"]
+        assert [Decimal(o["units"]) for o in new] == [Decimal(1_000_000)]
+        assert rig.trader.shown.replaces_waiting == 0
+
+    run(work())

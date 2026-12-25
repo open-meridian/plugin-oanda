@@ -84,6 +84,13 @@ class Asked:
     def refused_count(self) -> int:
         return int(self._kept.value.get("refused_count") or 0)
 
+    @property
+    def refused_units(self) -> dict[str, dict[str, str]]:
+        """The units of each placement's refused fills, by execution ID:
+        filled at OANDA, and on no execution of the book."""
+        held: dict[str, dict[str, str]] = self._kept.value.setdefault("refused_units", {})
+        return held
+
     def set_aside(self, key: str, name: str, why: str, at: str, entry: Json) -> None:
         """A report the book refused for good, or that cannot be made, kept
         with its terms, once by its key: a stop before what waited is done

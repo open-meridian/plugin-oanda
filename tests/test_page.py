@@ -260,6 +260,7 @@ def test_connection_shows_the_reports_not_answered_and_those_refused() -> None:
     trader = page._now().trader
     assert trader is not None
     trader.shown = Shown(
+        replaces_waiting=1,
         unanswered=2,
         unanswered_since="2026-10-13T15:00:00+00:00",
         unanswered_why="ReportExecution: timeout",
@@ -268,4 +269,5 @@ def test_connection_shows_the_reports_not_answered_and_those_refused() -> None:
     )
     shown = client.get("/", "admin", tab="trading").body
     assert "2 reports are not answered by the book" in shown and "2026-10-13T15:00" in shown
+    assert "1 replace waits, not sent to OANDA" in shown
     assert "1 report was refused by the book for good" in shown and "PLC-1: fill" in shown

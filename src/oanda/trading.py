@@ -403,6 +403,8 @@ class Worked:
     changes: set[str] = field(default_factory=set)
     replaced: int = 0
     replacing: tuple[str, Decimal, ops.Money | None, str] | None = None
+    #: A replace not sent yet: what OANDA filled of the order is not known.
+    replace_waits: tuple[ops.Placement, ops.Order, ops.ChangeRequest] | None = None
 
     @property
     def oanda_order_id(self) -> str:
@@ -422,6 +424,8 @@ class Shown:
     held: int = 0
     unknown: int = 0
     waiting: int = 0
+    #: The replaces not sent yet: what OANDA filled is not known.
+    replaces_waiting: int = 0
     last_poll: datetime | None = None
     error: str = ""
     #: The reports the book has not answered, since when, and why the oldest.
@@ -1315,6 +1319,7 @@ class Trader(connectivity.Role):
             # delivers the placement again with its acknowledgement.
             return
         worked.changes.update(request.change_request_id for request in pending)
+        worked.replace_waits = None  # the later request stands
         kinds = [request.placement_change.kind for request in pending]
         if ops.PLACEMENT_CHANGE_KIND_CANCEL in kinds:
             if not worked.cancel_sent:
@@ -1396,8 +1401,24 @@ class Trader(connectivity.Role):
             order.expire_time_ns or order.expire_date
         ):
             why = "a good-till-date order states no date"
-        elif quantity <= worked.filled:
-            why = "the new quantity is no more than what is filled"
+        filled = Decimal(0)
+        if not why:
+            # What OANDA filled and the book does not hold yet counts too:
+            # OANDA is asked for the rest alone, never for more.
+            read = await self._take_transactions()
+            known = self._filled_at_oanda(worked)
+            if not read or known is None or worked.code != connection.account_id:
+                worked.replace_waits = (placement, order, request)
+                self._once(
+                    f"replace:{request.change_request_id}",
+                    f"{worked.placement_id}: the replace waits, nothing sent: what OANDA "
+                    "filled of the order is not all read yet; looked at again each poll",
+                )
+                return
+            filled = known
+            if quantity <= filled:
+                why = "the new quantity is no more than what is filled"
+        worked.replace_waits = None
         if why:
             # Its raw record names the venue account and the connection, as a
             # placement's rejection does (0.6.0, as SDK 0.32.0's Trader).
@@ -1424,7 +1445,7 @@ class Trader(connectivity.Role):
             order,
             worked,
             client_id,
-            quantity=quantity - worked.filled,
+            quantity=quantity - filled,
             limit=limit,
             tif=tif,
         )
@@ -1454,6 +1475,41 @@ class Trader(connectivity.Role):
         new_id = str(created.get("id") or "") if isinstance(created, dict) else ""
         await self._replaced(worked, request.change_request_id, new_id, quantity, limit, raw)
         await self._take_transactions()
+
+    def _filled_at_oanda(self, worked: Worked) -> Decimal | None:
+        """What OANDA filled of a placement's orders, of the transactions
+        read: the executions in the book, the fills that wait, and those the
+        book refused. None where one that waits states no units."""
+        outside = dict(self._asked.refused_units.get(worked.placement_id) or {})
+        for each in self._waiting.value:
+            if (
+                each.get("type") == "ORDER_FILL"
+                and self._order_named(each) == worked.placement_id
+            ):
+                outside[self._transaction_named(each)] = str(each.get("units") or "")
+        total = worked.filled
+        for execution, stated in outside.items():
+            if execution in worked.executions:
+                continue
+            units = _number(stated)
+            if not units:
+                return None
+            total += abs(units)
+        return total
+
+    async def _replace_waiting(self) -> None:
+        """The replaces not sent yet, looked at again; none under a stop."""
+        for worked in list(self.working.values()):
+            if worked.replace_waits is None:
+                continue
+            placement, order, request = worked.replace_waits
+            if worked.ended:
+                worked.replace_waits = None
+                continue
+            held = self.in_force(placement.account_id)
+            stopped = held is not None and held.value == ops.TRADING_INSTRUCTION_VALUE_STOP
+            if not stopped and not worked.cancel_sent:
+                await self._replace(placement, order, worked, request)
 
     async def _replaced(
         self,
@@ -1538,6 +1594,7 @@ class Trader(connectivity.Role):
                 if worked.replacing is not None:
                     await self._replace_unanswered(connection, worked)
             await self._take_transactions()
+            await self._replace_waiting()
         # The lock is let go between, so a stop heard meanwhile comes first.
         async with self._turn():
             connection = self._connection()
@@ -1575,6 +1632,11 @@ class Trader(connectivity.Role):
                     and not self._behind(each)
                 )
                 + sum(1 for roll in rolls if not roll.get("why") and not self._uncharged(roll)),
+                replaces_waiting=sum(
+                    1
+                    for w in self.working.values()
+                    if not w.ended and w.replace_waits is not None
+                ),
                 last_poll=self._now(),
                 unanswered=len(unanswered),
                 unanswered_since=str(oldest.get("since") or ""),
@@ -1584,11 +1646,12 @@ class Trader(connectivity.Role):
                 refused_last=f"{refused[-1]['name']}: {refused[-1]['why']}" if refused else "",
             )
 
-    async def _take_transactions(self) -> None:
-        """The account's transactions since the last taken, each in turn."""
+    async def _take_transactions(self) -> bool:
+        """The account's transactions since the last taken, each in turn;
+        True where OANDA's last is taken."""
         connection = self._connection()
         if connection is None:
-            return
+            return False
         account = connection.account_id
         since = str(self._cursor.value.get(account) or "")
         try:
@@ -1598,27 +1661,28 @@ class Trader(connectivity.Role):
                 held = await self._timed(connection.venue.account(account))
                 self._cursor.value[account] = str(held.get("lastTransactionID") or "0")
                 self._cursor.save()
-                return
+                return True
             transactions, _ = await self._timed(
                 connection.venue.transactions_since(account, since)
             )
         except VenueError as failure:
             self.shown.error = str(failure)
             log.warning("transactions not read: %s", failure)
-            return
+            return False
         for transaction in transactions:
             if self._unheard >= UNHEARD_MOST:
-                return  # the book answers little now: the rest at the next read
+                return False  # the book answers little now: the rest at the next read
             if self._full():
                 self._once(
                     "full",
                     f"{account}: {KEPT_MOST} reports wait to be sent again; OANDA's later "
                     "transactions are read once some are answered",
                 )
-                return
+                return False
             await self.take(connection, transaction)
             self._cursor.value[account] = str(transaction.get("id") or since)
             self._cursor.save()
+        return True
 
     async def take(self, connection: Connection, transaction: Json) -> None:
         """One transaction, as the stream or a read gave it."""
@@ -1968,6 +2032,9 @@ class Trader(connectivity.Role):
                 ] = entry["execution"]
                 self._trades.save()
                 await self._charge_held(connection, opened)
+            if entry["placement"]:
+                units = self._asked.refused_units.setdefault(entry["placement"], {})
+                units[entry["execution"]] = entry["units"]
             # The trades it closed may be other fills', which the book holds.
             raw = self.plugin.raw_record(entry["raw"])
             await self._closing_charges(connection, fill, entry["txn"], entry["at_ns"], raw)

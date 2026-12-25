@@ -244,6 +244,7 @@ async def _lake_connection(request: meridian.Request) -> records.LakeConnectionR
         if current is None or current.trading
         else _turned_off(connection_id=current.connection_id),
         waiting_for_a_value_date=shown.waiting if shown else 0,
+        replaces_waiting=shown.replaces_waiting if shown else 0,
         reports_unanswered=shown.unanswered if shown else 0,
         reports_unanswered_since=shown.unanswered_since if shown else "",
         reports_unanswered_why=shown.unanswered_why if shown else "",
