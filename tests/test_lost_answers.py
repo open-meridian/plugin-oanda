@@ -15,7 +15,6 @@ from typing import Any
 
 import pytest
 from meridian import CallFailed, CommandRefused
-from meridian.operations import as_decimal
 from meridian.plugin.v1 import operations_pb2 as ops
 from meridian.suites import Recorder
 from meridian.v1 import sidecar_pb2
@@ -363,45 +362,49 @@ def test_an_orders_reports_never_overtake_its_fill() -> None:
     assert told[-2].row == "ReportExecution"
 
 
-def test_a_changes_answer_never_overtakes_its_orders_fill() -> None:
-    """A partial fill not answered, then a replace OANDA takes: the book
-    hears it replaced after the fill, a restart between or not."""
+@pytest.mark.parametrize("dated", [True, False])
+def test_a_changes_answer_is_reported_at_once_and_never_again(dated: bool) -> None:
+    """While a part's fill waits, unanswered or with no value date, a replace
+    OANDA takes and one it refuses are each told as they are answered; one
+    the book does not answer is not sent again."""
     recorder = Recorder("oanda")
+    dates: dict[str, Any] = {"read": spot_of}
+
+    def told() -> list[int]:
+        return events(recorder)[1:]
 
     async def work() -> None:
-        rig = TradeRig(recorder)
+        rig = TradeRig(recorder, dates=lambda p: dates["read"](p))
         book = Book(rig)
         await rig.started()
-        size = f"{synthetic.WORKS + 3000}"  # what is left of it works too
-        await placed(rig, ONE, quantity=size)
-        (order,) = rig.venue.orders()
-        rig.venue._add(
-            "ORDER_FILL", rig.venue._clock.text(), orderID=order["id"], clientOrderID=ONE,
-            instrument="EUR_USD", units="3000", fullVWAP="1.08000", price="1.08000",
-        )  # fmt: skip
-        book.lost["ReportExecution"] = every
+        await placed(rig, ONE, quantity="1003000")
+        partly_filled(rig)
+        if dated:
+            book.lost["ReportExecution"] = every
+        else:
+            dates["read"] = lambda _: not_held()
         await polled(rig)
-        working = ops.PLACEMENT_STATE_WORKING
-        held = placement(ONE, quantity=size, state=working, venue_order_id=order["id"])
-        replace = asking(held, ops.PLACEMENT_CHANGE_KIND_REPLACE, limit_price=money("1.07500"))
-        rig.holds(replace)
-        await rig.hear(replace)
-        assert len(rig.venue.orders()) == 2, "OANDA is asked at once"
-        replaced = ops.PLACEMENT_EVENT_REPLACED
-        assert all(p.event != replaced for p in recorder.on("ReportPlacement"))
-        rig.holds(held)
-        rig.trader = rig.make()
-        await rig.trader.start()
+        await rig.hear(replacing(rig))
+        assert told() == [ops.PLACEMENT_EVENT_REPLACED]
+        kept = [each["type"] for each in rig.kept["waiting"].value]
+        assert kept == ["ORDER_FILL", "ORDER_CANCEL"], "OANDA's own transactions alone"
+
+        def lost(params: Any) -> Any:
+            raise CallFailed("ReportPlacement", "timeout", "no answer in its time")
+
+        recorder.answer("ReportPlacement", lost)
+        refused = replacing(rig, "CRQ-2", quantity=decimal(f"{synthetic.REJECTED + 3000}"))
+        with contextlib.suppress(CallFailed):
+            await rig.hear(refused)
+        recorder.answer("ReportPlacement", lambda _: ops.ReportPlacementResult())
         book.lost.clear()
-        await polled(rig)
-        assert rig.kept["waiting"].value == []
+        dates["read"] = spot_of
+        for _ in range(3):
+            await polled(rig)
+        assert told() == [ops.PLACEMENT_EVENT_REPLACED, ops.PLACEMENT_EVENT_REJECTED]
+        assert rig.kept["waiting"].value == [] and book.fills() == [ONE]
 
     run(work())
-    told = [s for s in recorder.sent if s.row in ("ReportExecution", "ReportPlacement")]
-    assert told[-2].row == "ReportExecution"
-    assert told[-1].row == "ReportPlacement"
-    assert told[-1].params.event == ops.PLACEMENT_EVENT_REPLACED
-    assert as_decimal(told[-1].params.limit_price.amount) == Decimal("1.07500")
 
 
 def test_what_waits_is_bounded_and_the_rest_is_left_at_oanda(
@@ -879,9 +882,6 @@ def test_a_date_read_that_does_not_answer_is_asked_three_times_at_most() -> None
     run(work())
 
 
-# ── A change's answer that waits, and a restart ─────────────────────────────
-
-
 def partly_filled(rig: TradeRig, units: str | None = "3000") -> None:
     """A part of ONE's order filled at OANDA."""
     order = rig.venue.orders()[0]
@@ -906,72 +906,6 @@ def replacing(rig: TradeRig, crq: str = "CRQ-1", **change: Any) -> ops.Placement
 
 def events(recorder: Recorder) -> list[int]:
     return [p.event for p in recorder.on("ReportPlacement")]
-
-
-def test_a_restart_while_a_changes_answer_waits_keeps_the_new_order() -> None:
-    recorder = Recorder("oanda")
-
-    async def work() -> None:
-        rig = TradeRig(recorder)
-        book = Book(rig)
-        await rig.started()
-        await placed(rig, ONE, quantity="1003000")
-        partly_filled(rig)
-        book.lost["ReportExecution"] = every
-        await polled(rig)
-        asked = replacing(rig, quantity=decimal("1005000"))
-        rig.holds(asked)
-        await rig.hear(asked)
-        new = rig.venue.orders()[1]["id"]
-        # The book has heard no answer, so the change is asked for still.
-        await restarted(rig, asked)
-        assert len(rig.venue.orders()) == 2, "OANDA is not asked again"
-        worked = rig.trader.working[ONE]
-        assert worked.oanda_order_id == new and worked.replaced == 1
-        assert worked.quantity == Decimal(1005000)
-        await rig.venue.cancel(ACCOUNT, new)
-        await polled(rig)
-        book.lost.clear()
-        await polled(rig)
-        await polled(rig)
-
-    run(work())
-    ended = [ops.PLACEMENT_EVENT_REPLACED, ops.PLACEMENT_EVENT_CANCELLED]
-    assert events(recorder)[-2:] == ended, "the new order's end is reported"
-
-
-def test_a_changes_answer_not_answered_is_sent_again_unchanged() -> None:
-    recorder = Recorder("oanda")
-    replaced = ops.PLACEMENT_EVENT_REPLACED
-
-    def lost(params: Any) -> Any:
-        if params.event == replaced and dead:
-            raise CallFailed("ReportPlacement", "timeout", "no answer in its time")
-        return ops.ReportPlacementResult()
-
-    dead = [True]
-
-    async def work() -> None:
-        rig = TradeRig(recorder)
-        Book(rig)
-        recorder.answer("ReportPlacement", lost)
-        await rig.started()
-        await placed(rig, ONE, quantity="1003000")
-        asked = replacing(rig)
-        rig.holds(asked)
-        with contextlib.suppress(CallFailed):
-            await rig.hear(asked)
-        await restarted(rig, asked)
-        await polled(rig)
-        dead.clear()
-        await polled(rig)
-        await polled(rig)
-        assert len(rig.venue.orders()) == 2 and rig.kept["waiting"].value == []
-
-    run(work())
-    told = [p for p in recorder.on("ReportPlacement") if p.event == replaced]
-    assert len(told) > 2 and len({p.SerializeToString(deterministic=True) for p in told}) == 1
-    assert told[0].idempotency_key
 
 
 # ── A replacement's quantity ────────────────────────────────────────────────
@@ -1113,19 +1047,6 @@ async def _a_refused_fill(rig: TradeRig, book: Book) -> None:
     await rig.trader.poll()
 
 
-async def _a_change(rig: TradeRig, book: Book) -> None:
-    """A part of an order filled, then the order replaced."""
-    held = placement(ONE, quantity="1003000")
-    rig.holds(held)
-    await rig.hear(held)
-    partly_filled(rig)
-    await rig.trader.poll()
-    asked = replacing(rig)
-    rig.holds(asked)
-    await rig.hear(asked)
-    await rig.trader.poll()
-
-
 def _booked(book: Book, rig: TradeRig) -> dict[str, Any]:
     """What the book holds, and what the plugin's files keep for later. An
     order's acknowledgement carries no key, so it is left out."""
@@ -1151,7 +1072,7 @@ def _booked(book: Book, rig: TradeRig) -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize("scene", [_an_accept, _a_refused_fill, _a_change])
+@pytest.mark.parametrize("scene", [_an_accept, _a_refused_fill])
 def test_a_stop_at_any_step_loses_nothing_and_doubles_nothing(
     scene: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1169,8 +1090,6 @@ def test_a_stop_at_any_step_loses_nothing_and_doubles_nothing(
         steps = Steps(at)
         rig = TradeRig(Recorder("oanda"))
         book = Book(rig)
-        reply = lambda _: ops.ReportPlacementResult()  # noqa: E731
-        rig.recorder.answer("ReportPlacement", book._row("ReportPlacement", reply))
         book.lost = dict.fromkeys(
             ("ReportExecution", "ReportCharge", "ReportValueDateRoll"), steps
         )
