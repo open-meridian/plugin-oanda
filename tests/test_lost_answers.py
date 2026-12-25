@@ -823,3 +823,56 @@ def test_what_0_11_1_kept_naming_no_account_is_read(tmp_path: Path) -> None:
         assert rig.kept["waiting"].value == []
 
     run(work())
+
+
+# ── What one act may hold a stop up by ──────────────────────────────────────
+
+
+def test_after_three_sends_without_an_answer_the_rest_are_kept_unsent() -> None:
+    recorder = Recorder("oanda")
+
+    async def work() -> None:
+        rig = TradeRig(recorder)
+        book = Book(rig)
+        await rig.started()
+        await placed(rig, ONE)
+        for _ in range(19):
+            rig.venue.in_the_app("EUR_USD", Decimal(1000))
+        await polled(rig)
+        assert len(book.fills()) == 20
+        book.lost["ReportCharge"] = every
+        rig.venue.roll()
+        # One act under the lock: the financing is read as a placement is heard.
+        await rig.hear(placement(ONE, filled=True))
+        assert len(recorder.on("ReportCharge")) == trading.UNHEARD_MOST
+        assert len(rig.trader._asked.charges) == 20, "each kept"
+        for _ in range(3):
+            before = len(recorder.on("ReportCharge"))
+            await polled(rig)
+            assert len(recorder.on("ReportCharge")) - before <= trading.UNHEARD_MOST
+        assert rig.trader.shown.unanswered == 20, "and shown"
+        book.lost.clear()
+        await polled(rig)
+        await polled(rig)
+        assert len(book.charges()) == 20 and rig.trader.shown.unanswered == 0
+
+    run(work())
+
+
+def test_a_date_read_that_does_not_answer_is_asked_three_times_at_most() -> None:
+    asked: list[Any] = []
+
+    def silent(params: Any) -> Any:
+        asked.append(params)
+        raise CallFailed("ComputeDate", "timeout", "no answer in its time")
+
+    async def work() -> None:
+        rig = TradeRig(Recorder("oanda"), dates=silent)
+        Book(rig)
+        await rig.started()
+        for _ in range(9):
+            rig.venue.in_the_app("EUR_USD", Decimal(1000))
+        await rig.hear(placement(ONE, filled=True))
+        assert len(asked) == trading.UNHEARD_MOST
+
+    run(work())

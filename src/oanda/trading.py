@@ -181,7 +181,7 @@ import asyncio
 import contextlib
 import logging
 import time as clock
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
@@ -222,10 +222,13 @@ SYNTHETIC_POLL_SECONDS = 1
 #: A change's answer kept among the transactions that wait.
 CHANGE_ANSWERED = "CHANGE_ANSWERED"
 
-#: The seconds a report is given to be answered, and how many may go without
-#: an answer before a read or a retry leaves the rest to the next poll.
+#: The seconds the book is given to answer a report, or a read a report is
+#: made with, and how many may go without an answer before one hold of the
+#: lock, which a stop needs, keeps the rest unsent for the next.
 BOOK_SECONDS = 10.0
 UNHEARD_MOST = 3
+#: Why a report waits that was kept and not sent.
+NOT_SENT = "not sent yet: reports before it went unanswered"
 #: The most reports kept to be sent again before no more transactions are read.
 KEPT_MOST = 500
 #: How often the book is read again for a placement a waiting fill names.
@@ -432,6 +435,16 @@ class Shown:
     refused_last: str = ""
 
 
+@contextlib.contextmanager
+def _in_time() -> Iterator[None]:
+    """Each act and read within given `BOOK_SECONDS` to be answered."""
+    token = READ_DEADLINE.set(BOOK_SECONDS)
+    try:
+        yield
+    finally:
+        READ_DEADLINE.reset(token)
+
+
 class Trader(connectivity.Role):
     """OANDA's connectivity work, beside its custody reads: the connectivity
     role's class (open-meridian 0.35: each role one class), its acts made on
@@ -490,7 +503,7 @@ class Trader(connectivity.Role):
         self._said: set[str] = set()
         # The date read's last answer that gave no date, for the log.
         self._last_outcome = ""
-        # The reports given no answer in this read or retry; when each kept
+        # The reports given no answer in this hold of the lock; when each kept
         # one was last tried, in turns; and when the book was last read for
         # the placement a waiting fill names.
         self._unheard = 0
@@ -569,6 +582,20 @@ class Trader(connectivity.Role):
             if ack:
                 self.latency.order_ack(SESSION, took)
         return answered
+
+    # ── One act at a time ───────────────────────────────────────────────
+
+    @contextlib.asynccontextmanager
+    async def _turn(self) -> AsyncIterator[None]:
+        """The lock, held for one act. A stop waits for it, so at most
+        `UNHEARD_MOST` reports go unanswered while it is held."""
+        async with self._lock:
+            self._unheard = 0
+            yield
+
+    def _not_heard(self, failed: BaseException) -> None:
+        if not isinstance(failed, meridian.CommandRefused):
+            self._unheard += 1
 
     # ── Reading the book ────────────────────────────────────────────────
 
@@ -718,7 +745,7 @@ class Trader(connectivity.Role):
             return
         if self.waits_to_start and not self.started:
             return  # start reads the book's placements itself
-        async with self._lock:
+        async with self._turn():
             await self._resume(placement, None, ())
             await self._take_transactions()
 
@@ -726,7 +753,7 @@ class Trader(connectivity.Role):
         instruction: ops.TradingInstruction = heard.message.instruction
         if self.waits_to_start and not self.started:
             return  # start reads the instructions in force itself
-        async with self._lock:
+        async with self._turn():
             self._hold(instruction)
             if instruction.value == ops.TRADING_INSTRUCTION_VALUE_STOP:
                 await self._stop(instruction)
@@ -1458,7 +1485,7 @@ class Trader(connectivity.Role):
         """One poll: the book's placements changed since the last, the
         unanswered asked about, then the account's transactions since the
         last taken, and fills waiting for their value date asked again."""
-        async with self._lock:
+        async with self._turn():
             connection = self._connection()
             if connection is None:
                 return
@@ -1472,7 +1499,13 @@ class Trader(connectivity.Role):
                 if worked.replacing is not None:
                     await self._replace_unanswered(connection, worked)
             await self._take_transactions()
+        # The lock is let go between, so a stop heard meanwhile comes first.
+        async with self._turn():
+            connection = self._connection()
+            if connection is None:
+                return
             await self._retry_waiting(connection)
+        async with self._turn():
             await self._retry_rolls()
             rolls = self._rolling.value.get("waiting_rolls") or []
             unanswered = [
@@ -1534,7 +1567,6 @@ class Trader(connectivity.Role):
             self.shown.error = str(failure)
             log.warning("transactions not read: %s", failure)
             return
-        self._unheard = 0
         for transaction in transactions:
             if self._unheard >= UNHEARD_MOST:
                 return  # the book answers little now: the rest at the next read
@@ -1565,6 +1597,7 @@ class Trader(connectivity.Role):
                     await self._fill(connection, transaction)
                 except meridian.MeridianError as failed:
                     # What it is reported with was not read: it waits alone.
+                    self._not_heard(failed)
                     log.warning("fill %s waits: %s", transaction.get("id"), said(failed))
                     self._wait(transaction)
         elif kind == "DAILY_FINANCING":
@@ -1695,10 +1728,15 @@ class Trader(connectivity.Role):
     ) -> tuple[str, Any]:
         """A report sent under its key, from the terms kept of it: what
         became of it, and the book's answer where it gave one. Nothing is
-        raised; why it waits is noted on its entry."""
-        token = READ_DEADLINE.set(BOOK_SECONDS)
+        raised; why it waits is noted on its entry. Not sent where the book
+        left as many unanswered already as may be."""
+        if self._unheard >= UNHEARD_MOST:
+            entry.setdefault("why", NOT_SENT)
+            entry.setdefault("since", self._now().isoformat())
+            return WAITS, None
         try:
-            return HELD, await act()
+            with _in_time():
+                return HELD, await act()
         except Exception as failed:
             outcome, why = outcome_of(failed, entry), said(failed)
             if outcome == HELD:
@@ -1707,15 +1745,12 @@ class Trader(connectivity.Role):
                 log.error("%s: refused by the book for good, set aside: %s", name, why)
                 self._asked.set_aside(key, name, why, self._now().isoformat(), entry)
             else:
-                if not entry.get("why"):
+                if entry.get("why", NOT_SENT) == NOT_SENT:
                     log.warning("%s: not answered, sent again each poll: %s", name, why)
-                if not isinstance(failed, meridian.CommandRefused):
-                    self._unheard += 1
+                self._not_heard(failed)
                 entry["why"] = why
                 entry.setdefault("since", self._now().isoformat())
             return outcome, None
-        finally:
-            READ_DEADLINE.reset(token)
 
     async def _fill(self, connection: Connection, fill: Json) -> None:
         worked = self._by_order(
@@ -1746,14 +1781,19 @@ class Trader(connectivity.Role):
         the latest rules and calendars held (`as_of_ns` zero), so a rule the
         deployment pulled after the moment answers the next ask; the moment
         chooses the trade date, and the answer's basis names the versions."""
+        if self._unheard >= UNHEARD_MOST:
+            self._last_outcome = "not asked yet"
+            return None
         try:
-            settles = await self.compute_date(
-                spot=ops.SpotDateInputs(
-                    pair_instrument_ids=[base_instrument, quote_instrument], at_ns=at_ns
-                ),
-                as_of_ns=0,
-            )
+            with _in_time():
+                settles = await self.compute_date(
+                    spot=ops.SpotDateInputs(
+                        pair_instrument_ids=[base_instrument, quote_instrument], at_ns=at_ns
+                    ),
+                    as_of_ns=0,
+                )
         except meridian.MeridianError as failed:
+            self._not_heard(failed)
             self._last_outcome = said(failed)
             return None
         if settles.outcome == ops.DATE_OUTCOME_COMPUTED and settles.date:
@@ -2034,8 +2074,9 @@ class Trader(connectivity.Role):
         if units == 0 or price is None:
             log.warning("%s: a fill states no units or price: %s", order_id, transaction_id)
             return True
-        base_instrument = pair.base_instrument or await self._cash(pair.base)
-        quote_instrument = pair.quote_instrument or await self._cash(pair.quote)
+        with _in_time():
+            base_instrument = pair.base_instrument or await self._cash(pair.base)
+            quote_instrument = pair.quote_instrument or await self._cash(pair.quote)
         if not (base_instrument and quote_instrument):
             if not retried:
                 self._wait(fill)
@@ -2102,10 +2143,11 @@ class Trader(connectivity.Role):
         if done is None or entry.get("why"):
             # Booked before its answer was heard, so its ems may have
             # accepted it already, on a placement heard and passed over.
-            made = await self._in_book(
-                f"accept:{order_id}",
-                lambda p: order_id in (p.venue_order_id, *p.venue_order_ids),
-            )
+            with _in_time():
+                made = await self._in_book(
+                    f"accept:{order_id}",
+                    lambda p: order_id in (p.venue_order_id, *p.venue_order_ids),
+                )
             if made is not None:
                 await self._adopt(made[0])
 
@@ -2574,8 +2616,6 @@ class Trader(connectivity.Role):
 
     async def _retry_rolls(self, pairs: set[str] | None = None) -> None:
         """The rolls kept, of `pairs` or of all, each pair's in order."""
-        if pairs is None:
-            self._unheard = 0
         stuck: set[str] = set()
         for entry in list(self._rolling.value.get("waiting_rolls") or []):
             pair_key = entry["pair_key"]
@@ -2587,7 +2627,6 @@ class Trader(connectivity.Role):
     async def _retry_waiting(self, connection: Connection) -> None:
         """What waits tried again, the least lately tried first, each order's
         in OANDA's order, as far as the book answers."""
-        self._unheard = 0
         seen: set[str] = set()
         while self._unheard < UNHEARD_MOST:
             fills = {
@@ -2613,6 +2652,7 @@ class Trader(connectivity.Role):
                 else:
                     done = await self._send_charge(turn)
             except meridian.MeridianError as failed:
+                self._not_heard(failed)
                 log.warning("%s waits: %s", turn, said(failed))
                 continue
             if done:
@@ -2651,7 +2691,8 @@ class Trader(connectivity.Role):
             return await self._originated(connection, transaction, retried=True)
         if worked is None and self._transaction_named(transaction) not in self._asked.fills:
             # Its own order, ended in the book, so not worked again on start.
-            found = await self._in_book(pid, lambda p: p.placement_id == pid)
+            with _in_time():
+                found = await self._in_book(pid, lambda p: p.placement_id == pid)
             if found is not None:
                 worked = await self._work_again(*found)
                 state = found[0].status.state
@@ -2768,7 +2809,7 @@ class Trader(connectivity.Role):
                         self.latency.alive(SESSION)
                     if heard.get("type") == "HEARTBEAT":
                         continue
-                    async with self._lock:
+                    async with self._turn():
                         await self._take_transactions()
                     if self._connection() != connection:
                         break
@@ -2786,7 +2827,7 @@ class Trader(connectivity.Role):
         left to start's reads, which come after them (`waits_to_start`)."""
         while self._connection() is None:
             await asyncio.sleep(1)
-        async with self._lock:
+        async with self._turn():
             self.started = True
             await self.start()
         following = asyncio.create_task(self.follow())
