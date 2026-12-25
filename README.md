@@ -214,6 +214,10 @@ is rejected `unsupported`, nothing sent.
 
 **Known limits of trading. Use practice accounts only:**
 
+- A stop can leave orders working at OANDA: those working when the plugin
+  starts with the stop in force, an order OANDA confirms after the stop, one
+  whose cancel OANDA does not answer, and the rest where a cancel cannot be
+  recorded. After a stop, check at OANDA.
 - An order's end whose report fails is not reported again, so the book shows
   the order as working.
 - A cancel OANDA does not answer is not asked again until a restart. A

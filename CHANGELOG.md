@@ -5,7 +5,7 @@
 - SDK 0.40.1: Connection's Trading shows a pause or a stop in force on the account.
 - This plugin has its own trading code: the SDK's fixes to its `Trader` are not in it. Fills state that their ID is OANDA's.
 - Fixed: a fill whose answer from the deployment is lost no longer blocks the account. It is sent again until answered and recorded once; only its own order waits.
-- Fixed: a financing charge whose answer is lost is charged once, also where it is charged again after an accept.
+- Fixed: a financing charge whose answer is lost is charged once, also where it is charged again after an accept. A charge whose answer 0.11.1 lost just before the upgrade can still be charged once more.
 - Connection shows the reports not answered, since when, and those refused for good.
 - Storage: a new file, `state/asked.json`, and `waiting.json` can also hold a cancel or a change's answer. 0.11.1's folder is read as it is. 0.11.1 can read this folder, but loses what waits in it, except fills and rolls.
 - The README lists the trading code's known limits. Use practice accounts only.
