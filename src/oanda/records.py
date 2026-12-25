@@ -220,3 +220,14 @@ class LakeConnectionRead(data.VenueConnection):
     stream_error: str = ""
     trading_turned_off: str = ""
     waiting_for_a_value_date: int = 0
+    #: The replaces not sent yet: what OANDA filled is not all read.
+    replaces_waiting: int = 0
+    #: The reports the book has not answered, sent again each poll: since
+    #: when, why the oldest, and whether as many wait as may.
+    reports_unanswered: int = 0
+    reports_unanswered_since: str = ""
+    reports_unanswered_why: str = ""
+    reports_full: bool = False
+    #: The reports the book refused for good, and the latest.
+    reports_refused: int = 0
+    reports_refused_last: str = ""

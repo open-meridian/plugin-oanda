@@ -66,6 +66,31 @@ or save the Environment again if Connections says it was saved as a value
 this version no longer offers (`practice`, from before 0.5.0). Until then
 agents may not place orders on it.
 
+## Reports not answered, or refused
+
+Connection says how many fills, charges or rolls wait for the deployment's
+answer, since when and why. Each is sent again unchanged and recorded once.
+Only what follows from it waits; other orders go on. Each is given ten
+seconds. After three reports or reads without an answer the plugin
+pauses sending until its next try, and a stop heard meanwhile goes first. It
+also lets a stop in after each second of work, between two reports. A fill of
+another account is sent once that account is in use again.
+
+At 500 kept for the account in use, OANDA's later transactions are read once
+some are done with. Fills and rolls that wait for a value date, or for
+anything else, count too.
+
+A report refused for good is not in the book. Connection gives how many were
+refused and names the latest by OANDA's transaction. The financing of a
+trade whose opening fill was refused cannot be charged, so each day's is
+counted there too.
+
+## A replace waits
+
+A replace asks OANDA only for what is not filled yet. Where the plugin has
+not read all that OANDA filled, nothing is sent: Connection says so, and the
+plugin looks again each poll. While a stop is in force it does not.
+
 ## A want declined
 
 On Datasets, a subject is declined "not covered" where no currency pair

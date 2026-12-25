@@ -206,7 +206,9 @@ is rejected `unsupported`, nothing sent.
   OANDA takes no execution acknowledgement, and the catalogue says so.
 - **An unanswered send** is resolved by asking OANDA for the order by its
   client ID. It is never sent again.
-- **Cancel and replace** are taken from the placement's change requests.
+- **Cancel and replace** are taken from the placement's change requests. A
+  replace asks OANDA only for what is not filled yet, and waits while that is
+  not known. One that waits is not sent while a stop is in force.
 - **Pause** and **stop**: a queued order is held. An order whose cancel was
   asked while it was held is still sent when trading resumes. A stop cancels
   working orders once, when it is heard: one in force at start, an order
@@ -214,14 +216,21 @@ is rejected `unsupported`, nothing sent.
 
 **Known limits of trading. Use practice accounts only:**
 
-- A fill the book recorded but whose answer was lost blocks the account: no
-  later fill, cancel or financing on it is reported, also after a restart.
-- An order's end whose report fails is not reported again, so the book shows
-  the order as working.
+- After the account in use is changed, a cancel or a stop can go to the wrong
+  account, and a financing charge to the wrong order. Before changing it, let
+  its orders end and check at OANDA.
+- A stop can leave orders working at OANDA: those working when the plugin
+  starts with the stop in force, an order OANDA confirms after the stop, one
+  whose cancel OANDA does not answer, and the rest where a cancel cannot be
+  recorded. A replace asked for under a stop is still sent. After a stop,
+  check at OANDA.
+- An order's cancel or expiry, and the answer to a replace, are reported once.
+  Where that report is lost, the book goes on showing the order as working or
+  the change as pending, and a restart does not always put it right. Check at
+  OANDA.
 - A cancel OANDA does not answer is not asked again until a restart. A
   replace can be dropped where the account has more than 100 orders, and a
   cancel asked while a replace is unanswered can leave the new order working.
-- A financing charge whose answer was lost is charged again.
 - A server error or an unreadable answer from OANDA is reported as a
   rejection, though OANDA may have taken the order.
 - Of two replaces asked for, the older can be sent after a restart. A price
