@@ -77,7 +77,8 @@ def test_a_buy_is_sent_as_oandas_units_and_its_fill_moves_both_legs() -> None:
     assert fill.computed_settlement_date == "2026-10-15" and fill.settlement_date == ""
     # OANDA's trading day: 11:00 in New York is the 13th's.
     assert fill.trade_date == "2026-10-13"
-    assert fill.idempotency_key == f"fill:{fill.venue_execution_id}"
+    assert fill.idempotency_key == f"fill:{ops.FINALITY_LEVEL_FINAL}:{fill.venue_execution_id}"
+    assert fill.execution_id_source == ops.EXECUTION_ID_SOURCE_VENUE
 
 
 def test_a_sell_is_negative_units() -> None:
@@ -153,7 +154,8 @@ def test_a_fill_that_waited_is_reported_once_the_rule_is_kept_after_it() -> None
     (fill,) = recorder.on("ReportExecution")
     assert fill.computed_settlement_date == "2026-10-15"
     assert fill.settlement_date_basis.rule.version == 1
-    assert fill.idempotency_key == f"fill:{fill.venue_execution_id}"
+    assert fill.idempotency_key == f"fill:{ops.FINALITY_LEVEL_FINAL}:{fill.venue_execution_id}"
+    assert fill.execution_id_source == ops.EXECUTION_ID_SOURCE_VENUE
     # Each ask names the fill's moment, which chooses the trade date.
     assert {asked.spot.at_ns for asked in recorder.on("ComputeDate")} == {fill.trade_time_ns}
 

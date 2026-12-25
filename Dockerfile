@@ -7,7 +7,7 @@
 # Move the two together when moving to a new SDK.
 #
 # BASE is for building against a base made locally rather than a released one.
-ARG BASE=ghcr.io/open-meridian/plugin-python:0.38.0@sha256:cdbfc0b4e2ff6921539f451890ca73f57eb8dff73db2422e59a1c474ca68b623
+ARG BASE=ghcr.io/open-meridian/plugin-python:0.40.1@sha256:dfc4f2c63edc54e8bea927d98004b19596963beea006603d6b310b0fd1df7149
 FROM ${BASE}
 WORKDIR /plugin
 # Installed from a mount rather than copied, so the image holds the installed

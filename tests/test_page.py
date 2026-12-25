@@ -9,6 +9,7 @@ from typing import Any, cast
 
 import meridian
 from meridian import edge
+from meridian.plugin.v1 import operations_pb2 as ops
 from meridian.suites import Recorder
 from meridian.testing import PageClient
 
@@ -64,7 +65,13 @@ def test_connection_says_read_only_and_offers_enable_trading_to_connectivitys_ad
     assert "Read-only" in shown and "Enable trading" in shown
     read = client.call_tool("read_connection", level="admin").data
     assert read["trading"]["accounts"] == [
-        {"venue_account_code": ACCOUNT, "trading": False, "order_types": [], "mapped": False}
+        {
+            "venue_account_code": ACCOUNT,
+            "trading": False,
+            "order_types": [],
+            "mapped": False,
+            "trading_instruction": "active",
+        }
     ]
     assert read["credentials"] == [{"label": "Access token", "set": False}]
     connections = client.get("/admin/connections", "admin").body
@@ -196,6 +203,24 @@ def test_connections_carry_the_demo_badge_and_say_an_old_environment_value() -> 
     assert data["environment"] == "Not set: save it again"
     assert data["badge"] == "Live (environment not confirmed)"
     assert data["environment_to_save"] == "practice"
+
+
+def test_trading_shows_a_pause_in_force_on_the_account() -> None:
+    client, _, _ = held()
+    trader = page._now().trader
+    assert trader is not None
+
+    def shown() -> str:
+        read = client.call_tool("read_connection", level="admin").data["trading"]
+        (account,) = read["accounts"]
+        return str(account["trading_instruction"])
+
+    assert shown() == "active"
+    trader.instructions[("pause",)] = ops.TradingInstruction(
+        target=ops.TradingInstructionTarget(instance_id=trader.me),
+        value=ops.TRADING_INSTRUCTION_VALUE_PAUSE,
+    )
+    assert shown() == "pause"
 
 
 def test_connection_draws_both_roles_sections_and_each_sessions_latency() -> None:

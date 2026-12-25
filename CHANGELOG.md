@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- SDK 0.40.1: Connection's Trading shows a pause or a stop in force on the account.
+
 ## 0.11.1
 
 - Fixed: a fill or roll waiting for its value date is reported once the deployment holds the pair's spot rule; before, it waited for ever.
