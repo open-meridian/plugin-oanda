@@ -25,7 +25,7 @@ from oanda.asked import REFUSED_MOST
 from oanda.connection import Connection
 from oanda.trading import execution_id
 
-from rigs import ACCOUNT, TradeRig, asking, money, not_held, placement, spot_of
+from rigs import ACCOUNT, TradeRig, asking, decimal, money, not_held, placement, spot_of
 
 ONE = "PLC-01JAE0000000000000000ONE"
 TWO = "PLC-01JAE0000000000000000TWO"
@@ -876,3 +876,98 @@ def test_a_date_read_that_does_not_answer_is_asked_three_times_at_most() -> None
         assert len(asked) == trading.UNHEARD_MOST
 
     run(work())
+
+
+# ── A change's answer that waits, and a restart ─────────────────────────────
+
+
+def partly_filled(rig: TradeRig, units: str | None = "3000") -> None:
+    """A part of ONE's order filled at OANDA."""
+    order = rig.venue.orders()[0]
+    stated = {} if units is None else {"units": units}
+    rig.venue._add(
+        "ORDER_FILL", rig.venue._clock.text(), orderID=order["id"], clientOrderID=ONE,
+        instrument="EUR_USD", fullVWAP="1.08000", price="1.08000", **stated,
+    )  # fmt: skip
+
+
+def replacing(rig: TradeRig, crq: str = "CRQ-1", **change: Any) -> ops.Placement:
+    """ONE as the book holds it, working, with a replace asked for."""
+    held = placement(
+        ONE,
+        quantity="1003000",
+        state=ops.PLACEMENT_STATE_WORKING,
+        venue_order_id=rig.venue.orders()[0]["id"],
+    )
+    change = change or {"limit_price": money("1.07500")}
+    return asking(held, ops.PLACEMENT_CHANGE_KIND_REPLACE, crq=crq, **change)
+
+
+def events(recorder: Recorder) -> list[int]:
+    return [p.event for p in recorder.on("ReportPlacement")]
+
+
+def test_a_restart_while_a_changes_answer_waits_keeps_the_new_order() -> None:
+    recorder = Recorder("oanda")
+
+    async def work() -> None:
+        rig = TradeRig(recorder)
+        book = Book(rig)
+        await rig.started()
+        await placed(rig, ONE, quantity="1003000")
+        partly_filled(rig)
+        book.lost["ReportExecution"] = every
+        await polled(rig)
+        asked = replacing(rig, quantity=decimal("1005000"))
+        rig.holds(asked)
+        await rig.hear(asked)
+        new = rig.venue.orders()[1]["id"]
+        # The book has heard no answer, so the change is asked for still.
+        await restarted(rig, asked)
+        assert len(rig.venue.orders()) == 2, "OANDA is not asked again"
+        worked = rig.trader.working[ONE]
+        assert worked.oanda_order_id == new and worked.replaced == 1
+        assert worked.quantity == Decimal(1005000)
+        await rig.venue.cancel(ACCOUNT, new)
+        await polled(rig)
+        book.lost.clear()
+        await polled(rig)
+        await polled(rig)
+
+    run(work())
+    ended = [ops.PLACEMENT_EVENT_REPLACED, ops.PLACEMENT_EVENT_CANCELLED]
+    assert events(recorder)[-2:] == ended, "the new order's end is reported"
+
+
+def test_a_changes_answer_not_answered_is_sent_again_unchanged() -> None:
+    recorder = Recorder("oanda")
+    replaced = ops.PLACEMENT_EVENT_REPLACED
+
+    def lost(params: Any) -> Any:
+        if params.event == replaced and dead:
+            raise CallFailed("ReportPlacement", "timeout", "no answer in its time")
+        return ops.ReportPlacementResult()
+
+    dead = [True]
+
+    async def work() -> None:
+        rig = TradeRig(recorder)
+        Book(rig)
+        recorder.answer("ReportPlacement", lost)
+        await rig.started()
+        await placed(rig, ONE, quantity="1003000")
+        asked = replacing(rig)
+        rig.holds(asked)
+        with contextlib.suppress(CallFailed):
+            await rig.hear(asked)
+        await restarted(rig, asked)
+        await polled(rig)
+        dead.clear()
+        await polled(rig)
+        await polled(rig)
+        assert len(rig.venue.orders()) == 2 and rig.kept["waiting"].value == []
+
+    run(work())
+    told = [p for p in recorder.on("ReportPlacement") if p.event == replaced]
+    assert len(told) > 2 and len({p.SerializeToString(deterministic=True) for p in told}) == 1
+    assert told[0].idempotency_key
