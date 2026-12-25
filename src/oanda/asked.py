@@ -56,8 +56,8 @@ def outcome_of(failed: Exception, entry: Json) -> str:
 
 
 class Asked:
-    """The file: `fills` by OANDA's transaction ID, `charges` by their
-    idempotency key, and the `refused`."""
+    """The file: `fills` by their execution ID, which names the account
+    and OANDA's transaction, `charges` by their idempotency key, and the `refused`."""
 
     def __init__(self, file: Path | None) -> None:
         self._kept = Kept(file, {})

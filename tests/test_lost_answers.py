@@ -22,6 +22,7 @@ from meridian.v1 import sidecar_pb2
 
 from oanda import synthetic, trading
 from oanda.asked import REFUSED_MOST
+from oanda.connection import Connection
 from oanda.trading import execution_id
 
 from rigs import ACCOUNT, TradeRig, asking, money, not_held, placement, spot_of
@@ -710,5 +711,115 @@ def test_the_financing_of_a_refused_fills_trade_is_shown(outside: bool) -> None:
         assert rig.trader.shown.refused == 3, "and the next day's"
         assert f":{trade}" in rig.trader.shown.refused_last
         assert book.charges() == []
+
+    run(work())
+
+
+# ── Two accounts, whose transactions bear the same IDs ──────────────────────
+
+OTHER = ACCOUNT[:-1] + "9"
+
+
+class OtherAccount(synthetic.SyntheticOanda):
+    """Another account's OANDA: its transactions numbered as the first's."""
+
+    def _check(self, account_id: str, asked: str) -> None:
+        assert account_id == OTHER, asked
+
+    async def transactions_since(self, account_id: str, since_id: str) -> tuple[list[Any], str]:
+        found, last = await super().transactions_since(account_id, since_id)
+        return [{**each, "accountID": OTHER} for each in found], last
+
+
+def in_use(rig: TradeRig, account: str, venue: Any) -> None:
+    """The account an admin chose, the same process going on."""
+    rig.trader._connection = lambda: Connection(
+        connection_id=f"synthetic:{account}",
+        account_id=account,
+        environment="synthetic",
+        venue=venue,
+        synthetic=True,
+        trading=True,
+    )
+
+
+def test_two_accounts_equal_transactions_are_told_apart(tmp_path: Path) -> None:
+    async def work() -> None:
+        rig = TradeRig(Recorder("oanda"))
+        book = Book(rig)
+        await rig.started()
+        other = OtherAccount(rig.clock, synthetic.state_file(tmp_path))
+        in_use(rig, OTHER, other)
+        await polled(rig)
+        in_use(rig, ACCOUNT, rig.venue)
+        book.lost["ReportExecution"] = every
+        order_id = rig.venue.in_the_app("EUR_USD", Decimal(2000))
+        await polled(rig)
+        first = rig.venue.transactions()[-1]["id"]
+        book.lost.clear()
+        in_use(rig, OTHER, other)
+        assert other.in_the_app("EUR_USD", Decimal(3000)) == order_id
+        assert other.transactions()[-1]["id"] == first
+        again = other._add(
+            "ORDER_FILL", other._clock.text(), orderID=order_id, instrument="EUR_USD",
+            units="1000", fullVWAP="1.08000", price="1.08000",
+        )["id"]  # fmt: skip
+        await polled(rig)
+        booked = [p.venue_execution_id for p in book.recorded["ReportExecution"]]
+        assert booked[1:] == [execution_id(OTHER, first), execution_id(OTHER, again)]
+        assert len(rig.kept["waiting"].value) == 1, "the first account's waits for its return"
+        in_use(rig, ACCOUNT, rig.venue)
+        await polled(rig)
+        assert rig.kept["waiting"].value == [] and len(book.fills()) == 3
+
+    run(work())
+
+
+def test_one_accounts_leftovers_do_not_fill_anothers_bound(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(trading, "KEPT_MOST", 2)
+
+    async def work() -> None:
+        rig = TradeRig(Recorder("oanda"))
+        book = Book(rig)
+        await rig.started()
+        other = OtherAccount(rig.clock, synthetic.state_file(tmp_path))
+        in_use(rig, OTHER, other)
+        await polled(rig)
+        in_use(rig, ACCOUNT, rig.venue)
+        book.lost["ReportExecution"] = every
+        for _ in range(2):
+            rig.venue.in_the_app("EUR_USD", Decimal(2000))
+        await polled(rig)
+        assert rig.trader.shown.full
+        book.lost.clear()
+        in_use(rig, OTHER, other)
+        other.in_the_app("EUR_USD", Decimal(3000))
+        await polled(rig)
+        assert not rig.trader.shown.full
+        assert book.recorded["ReportExecution"][-1].venue_account_code == OTHER
+
+    run(work())
+
+
+def test_what_0_11_1_kept_naming_no_account_is_read(tmp_path: Path) -> None:
+    dates: dict[str, Any] = {"read": lambda _: not_held()}
+
+    async def work() -> None:
+        rig = TradeRig(Recorder("oanda"), storage=tmp_path, dates=lambda p: dates["read"](p))
+        book = Book(rig)
+        await rig.started()
+        rig.venue.in_the_app("EUR_USD", Decimal(2000))
+        await polled(rig)
+        (kept,) = rig.kept["waiting"].value
+        del kept["accountID"]
+        rig.kept["waiting"].save()
+        dates["read"] = spot_of
+        await restarted(rig)
+        await polled(rig)
+        filled = execution_id(ACCOUNT, str(kept["id"]))
+        assert [p.venue_execution_id for p in book.recorded["ReportExecution"]] == [filled]
+        assert rig.kept["waiting"].value == []
 
     run(work())

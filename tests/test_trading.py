@@ -852,11 +852,11 @@ def test_a_fill_is_found_by_its_client_id_after_a_replace() -> None:
         rig.holds(held)
         await rig.hear(held)
         worked = rig.trader.working[held.placement_id]
-        assert rig.trader._by_order("", held.placement_id) is worked
-        assert rig.trader._by_order(worked.oanda_order_id, "") is worked
+        assert rig.trader._by_order(ACCOUNT, "", held.placement_id) is worked
+        assert rig.trader._by_order(ACCOUNT, worked.oanda_order_id, "") is worked
         worked.replaced = 1
-        assert rig.trader._by_order("", f"{held.placement_id}.r1") is worked
-        assert rig.trader._by_order("", f"{held.placement_id}.r2") is None
+        assert rig.trader._by_order(ACCOUNT, "", f"{held.placement_id}.r1") is worked
+        assert rig.trader._by_order(ACCOUNT, "", f"{held.placement_id}.r2") is None
 
     run(work())
 

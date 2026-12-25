@@ -1199,7 +1199,7 @@ class Trader(connectivity.Role):
         return Worked(
             placement_id=placement.placement_id,
             order_id=order.order_id,
-            code=connection.code,
+            code=placement.venue_account_code or connection.code,
             pair=pair.name,
             base_instrument=order.instrument_id,
             quote_instrument=quote_instrument,
@@ -1499,7 +1499,7 @@ class Trader(connectivity.Role):
                     1
                     for each in self._waiting.value
                     if each.get("type") == "ORDER_FILL"
-                    and str(each.get("id")) not in self._asked.fills
+                    and self._transaction_named(each) not in self._asked.fills
                     and not self._behind(each)
                 )
                 + sum(1 for roll in rolls if not roll.get("why") and not self._uncharged(roll)),
@@ -1553,7 +1553,8 @@ class Trader(connectivity.Role):
         """One transaction, as the stream or a read gave it."""
         kind = str(transaction.get("type") or "")
         if kind in ("ORDER_FILL", "ORDER_CANCEL"):
-            if any(each.get("id") == transaction.get("id") for each in self._waiting.value):
+            named = self._transaction_named(transaction)
+            if any(self._transaction_named(each) == named for each in self._waiting.value):
                 return  # kept before the cursor was: the process stopped between
             if self._behind(transaction):
                 self._wait(transaction)
@@ -1569,42 +1570,74 @@ class Trader(connectivity.Role):
         elif kind == "DAILY_FINANCING":
             await self._financing(connection, transaction)
         elif kind.endswith("_ORDER") and transaction.get("replacesOrderID"):
-            worked = self._by_order(str(transaction["replacesOrderID"]), "")
+            replaced = str(transaction["replacesOrderID"])
+            worked = self._by_order(connection.account_id, replaced, "")
             if worked is not None and str(transaction.get("id")) not in worked.order_ids:
                 worked.order_ids.append(str(transaction.get("id")))
 
-    def _by_order(self, oanda_order_id: str, client_id: str) -> Worked | None:
+    def _by_order(self, account: str, oanda_order_id: str, client_id: str) -> Worked | None:
+        """The placement on `account` an order of OANDA's was sent for."""
         for worked in self.working.values():
+            if worked.code != account:
+                continue
             if oanda_order_id and oanda_order_id in worked.order_ids:
                 return worked
             if client_id and client_id in worked.client_ids():
                 return worked
         return None
 
+    def _account_named(self, transaction: Json) -> str:
+        """The account a transaction is of: OANDA's IDs are one account's
+        own. One kept naming none, by an earlier version, is taken as the
+        account's in use."""
+        connection = self._connection()
+        in_use = connection.account_id if connection is not None else ""
+        return str(transaction.get("accountID") or in_use)
+
+    def _transaction_named(self, transaction: Json) -> str:
+        """A transaction by its account and OANDA's ID in it."""
+        return execution_id(self._account_named(transaction), str(transaction.get("id") or ""))
+
     def _full(self) -> bool:
+        """Whether as many reports of the account in use are kept as may be:
+        what another account left does not count."""
+        connection = self._connection()
+        if connection is None:
+            return False
+        account = connection.account_id
         rolls = self._rolling.value.get("waiting_rolls") or []
-        kept = len(self._waiting.value) + len(self._asked.charges) + len(rolls)
+        kept = (
+            sum(self._account_named(each) == account for each in self._waiting.value)
+            + sum(each["code"] == account for each in self._asked.charges.values())
+            + sum(str(each["pair_key"]).startswith(_pair_key(account, "")) for each in rolls)
+        )
         return kept >= KEPT_MOST
 
     def _order_named(self, transaction: Json) -> str:
         """The order a transaction is of: the placement it was sent for, else
-        OANDA's own order."""
+        OANDA's own order, by its account."""
         if transaction.get("type") == CHANGE_ANSWERED:
             return str(transaction["placement"])
+        account = self._account_named(transaction)
         order_id = str(transaction.get("orderID") or "")
         client = str(transaction.get("clientOrderID") or "")
-        worked = self._by_order(order_id, client)
+        worked = self._by_order(account, order_id, client)
         if worked is not None:
             return worked.placement_id
         if client and placement_of_client(client) in self._sent:
             return placement_of_client(client)
-        return order_id
+        return f"{account}:{order_id}"
 
     def _behind(self, transaction: Json) -> bool:
         """Whether an earlier report of the same order still waits."""
         return self._waits_before(
             self._order_named(transaction), str(transaction.get("id") or "")
         )
+
+    def _charge_behind(self, charge: Json) -> bool:
+        """Whether an earlier report of a charge's order still waits."""
+        named = charge["placement"] or f"{charge['code']}:{charge['order']}"
+        return self._waits_before(named, charge["txn"])
 
     def _waits_before(self, named: str, transaction_id: str) -> bool:
         """Whether a report of the order `named`, from a transaction before
@@ -1621,7 +1654,7 @@ class Trader(connectivity.Role):
         ] + [
             _place(each["txn"])
             for each in self._asked.charges.values()
-            if each["order"] == named
+            if named in (each["placement"], f"{each['code']}:{each['order']}")
         ]
 
     async def _change_answered(self, worked: Worked, answer: Json) -> None:
@@ -1636,6 +1669,7 @@ class Trader(connectivity.Role):
             {
                 "id": f"{after}+{n + 1}",
                 "type": CHANGE_ANSWERED,
+                "accountID": worked.code,
                 "placement": worked.placement_id,
                 "since": self._now().isoformat(),
                 "answer": answer,
@@ -1685,7 +1719,9 @@ class Trader(connectivity.Role):
 
     async def _fill(self, connection: Connection, fill: Json) -> None:
         worked = self._by_order(
-            str(fill.get("orderID") or ""), str(fill.get("clientOrderID") or "")
+            connection.account_id,
+            str(fill.get("orderID") or ""),
+            str(fill.get("clientOrderID") or ""),
         )
         if worked is None:
             client = str(fill.get("clientOrderID") or "")
@@ -1699,7 +1735,7 @@ class Trader(connectivity.Role):
         await self._report_fill(connection, worked, fill)
 
     def _wait(self, fill: Json) -> None:
-        self._waiting.value.append(fill)
+        self._waiting.value.append({**fill, "accountID": self._account_named(fill)})
         self._waiting.save()
 
     async def _value_date(
@@ -1763,7 +1799,7 @@ class Trader(connectivity.Role):
             "since": self._now().isoformat(),
             **terms,
         }
-        self._asked.fills[transaction_id] = entry
+        self._asked.fills[entry["execution"]] = entry
         self._asked.save()
         return entry
 
@@ -1835,7 +1871,7 @@ class Trader(connectivity.Role):
             await self._own_booked(connection, worked, fill, entry, done)
         else:
             await self._outside_booked(connection, fill, entry, done)
-        self._asked.fills.pop(entry["txn"], None)
+        self._asked.fills.pop(entry["execution"], None)
         self._asked.save()
         return True
 
@@ -1845,11 +1881,11 @@ class Trader(connectivity.Role):
         """A fill of a placement's order reported, or kept waiting for its
         value date or the book's answer; True where it is done with."""
         transaction_id = str(fill.get("id") or "")
-        entry = self._asked.fills.get(transaction_id)
+        venue_id = execution_id(connection.account_id, transaction_id)
+        entry = self._asked.fills.get(venue_id)
         if entry is None:
             if worked is None:
                 return False
-            venue_id = execution_id(connection.account_id, transaction_id)
             units, price, at_ns = self._terms(fill)
             if units == 0 or price is None:
                 log.warning(
@@ -1976,7 +2012,7 @@ class Trader(connectivity.Role):
         transaction_id = str(fill.get("id") or "")
         order_id = str(fill.get("orderID") or "")
         venue_id = execution_id(connection.account_id, transaction_id)
-        entry = self._asked.fills.get(transaction_id)
+        entry = self._asked.fills.get(venue_id)
         if entry is not None:
             return await self._book_fill(connection, fill, entry, retried)
         held = self._originals.get(order_id)
@@ -2209,7 +2245,9 @@ class Trader(connectivity.Role):
         key = f"{transaction_id}:{trade_id}"
         charged: list[str] = self._trades.value.setdefault("charged", [])
         placement_id = (self._trades.value.get("trades") or {}).get(trade_id)
-        if key in charged or any(e["of"] == key for e in self._asked.charges.values()):
+        if key in charged or any(
+            (e["code"], e["of"]) == (connection.code, key) for e in self._asked.charges.values()
+        ):
             return key if placement_id else ""
         day = moments.trading_day(at_ns).isoformat()
         amount = f"{-financing:f}"
@@ -2291,7 +2329,7 @@ class Trader(connectivity.Role):
 
     async def _send_unless_behind(self, key: str) -> None:
         kept = self._asked.charges.get(key)
-        if kept is not None and not self._waits_before(kept["order"], kept["txn"]):
+        if kept is not None and not self._charge_behind(kept):
             await self._send_charge(key)
 
     def _keep_charge(
@@ -2314,6 +2352,7 @@ class Trader(connectivity.Role):
         if key not in self._asked.charges:
             self._asked.charges[key] = {
                 "of": of,
+                "code": code,
                 "txn": of.split(":", 1)[0],
                 "placement": placement_id,
                 "order": order,
@@ -2363,8 +2402,9 @@ class Trader(connectivity.Role):
     def _uncharged(self, roll: Json) -> bool:
         """Whether a charge a roll names is not answered yet."""
         named = roll.get("charges") or []
+        code = str(roll["pair_key"]).split("|", 1)[0]
         return any(
-            entry["placement"] and entry["of"] in named
+            entry["placement"] and entry["code"] == code and entry["of"] in named
             for entry in self._asked.charges.values()
         )
 
@@ -2551,14 +2591,14 @@ class Trader(connectivity.Role):
         seen: set[str] = set()
         while self._unheard < UNHEARD_MOST:
             fills = {
-                str(each.get("id")): each
+                self._transaction_named(each): each
                 for each in self._waiting.value
                 if not self._behind(each)
             }
             charges = [
                 key
                 for key, each in self._asked.charges.items()
-                if not self._waits_before(each["order"], each["txn"])
+                if not self._charge_behind(each)
             ]
             ready = [key for key in (*fills, *charges) if key not in seen]
             if not ready:
@@ -2584,7 +2624,7 @@ class Trader(connectivity.Role):
 
     async def _again(self, connection: Connection, transaction: Json) -> bool:
         """One waiting transaction tried again; True where it is done with."""
-        if str(transaction.get("accountID") or connection.account_id) != connection.account_id:
+        if self._account_named(transaction) != connection.account_id:
             return False  # another account's, in use before: taken on its return
         if transaction.get("type") == "ORDER_CANCEL":
             await self._cancelled(connection, transaction)
@@ -2604,11 +2644,12 @@ class Trader(connectivity.Role):
                 self._asked.save()
             return outcome != WAITS
         client = str(transaction.get("clientOrderID") or "")
-        worked = self._by_order(str(transaction.get("orderID") or ""), client)
+        order_id = str(transaction.get("orderID") or "")
+        worked = self._by_order(connection.account_id, order_id, client)
         pid = placement_of_client(client) if client else ""
         if worked is None and not (pid and pid in self._sent):
             return await self._originated(connection, transaction, retried=True)
-        if worked is None and str(transaction.get("id")) not in self._asked.fills:
+        if worked is None and self._transaction_named(transaction) not in self._asked.fills:
             # Its own order, ended in the book, so not worked again on start.
             found = await self._in_book(pid, lambda p: p.placement_id == pid)
             if found is not None:
@@ -2620,7 +2661,8 @@ class Trader(connectivity.Role):
         return await self._report_fill(connection, worked, transaction, retried=True)
 
     async def _cancelled(self, connection: Connection, cancel: Json) -> None:
-        worked = self._by_order(str(cancel.get("orderID") or ""), "")
+        order_id = str(cancel.get("orderID") or "")
+        worked = self._by_order(connection.account_id, order_id, "")
         if worked is None or worked.ended:
             return
         reason = str(cancel.get("reason") or "")
