@@ -185,7 +185,9 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequen
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
+from functools import partial
 from pathlib import Path
+from time import monotonic
 from typing import Any, TypeVar
 
 import meridian
@@ -224,6 +226,9 @@ SYNTHETIC_POLL_SECONDS = 1
 #: lock, which a stop needs, keeps the rest unsent for the next.
 BOOK_SECONDS = 10.0
 UNHEARD_MOST = 3
+#: The seconds of work one hold of the lock does on what waits, looked at
+#: between reports: the rest goes on at the next, after a stop heard meanwhile.
+HOLD_SECONDS = 1.0
 #: Why a report waits that was kept and not sent.
 NOT_SENT = "not sent yet: reports before it went unanswered"
 #: The most reports kept to be sent again before no more transactions are read.
@@ -497,10 +502,13 @@ class Trader(connectivity.Role):
         self._said: set[str] = set()
         # The date read's last answer that gave no date, for the log.
         self._last_outcome = ""
-        # The reports given no answer in this hold of the lock; when each kept
+        # The reports given no answer in this hold of the lock, when it began
+        # and whether its time cut its work short; when each kept
         # one was last tried, in turns; and when the book was last read for
         # the placement a waiting fill names.
         self._unheard = 0
+        self._held_since = monotonic()
+        self._cut = False
         self._turns = 0
         self._tried: dict[str, int] = {}
         self._looked: dict[str, datetime] = {}
@@ -584,8 +592,28 @@ class Trader(connectivity.Role):
         """The lock, held for one act. A stop waits for it, so at most
         `UNHEARD_MOST` reports go unanswered while it is held."""
         async with self._lock:
-            self._unheard = 0
+            self._unheard, self._held_since, self._cut = 0, monotonic(), False
             yield
+
+    def _time_up(self) -> bool:
+        """Whether this hold has done its `HOLD_SECONDS` on what waits."""
+        self._cut = monotonic() - self._held_since >= HOLD_SECONDS
+        return self._cut
+
+    async def _by_holds(self, work: Callable[[Connection], Awaitable[Any]]) -> int:
+        """Work on what waits, as many holds of the lock as its time cuts it
+        into; how many reports went unanswered, which ends it too."""
+        unheard = 0
+        while True:
+            await asyncio.sleep(0)  # what was heard meanwhile comes first
+            async with self._turn():
+                connection = self._connection()
+                if connection is None:
+                    return unheard
+                await work(connection)
+                unheard += self._unheard
+                if not self._cut or unheard >= UNHEARD_MOST:
+                    return unheard
 
     def _not_heard(self, failed: BaseException) -> None:
         if not isinstance(failed, meridian.CommandRefused):
@@ -1463,19 +1491,18 @@ class Trader(connectivity.Role):
             1 for w in self.working.values() if not w.ended and w.replace_waits is not None
         )
 
-    async def _replace_waiting(self) -> None:
-        """The replaces not sent yet, looked at again; none under a stop."""
-        for worked in list(self.working.values()):
-            if worked.replace_waits is None:
-                continue
-            placement, order, request = worked.replace_waits
-            if worked.ended:
-                worked.replace_waits = None
-                continue
-            held = self.in_force(placement.account_id)
-            stopped = held is not None and held.value == ops.TRADING_INSTRUCTION_VALUE_STOP
-            if not stopped and not worked.cancel_sent:
-                await self._replace(placement, order, worked, request)
+    async def _replace_waiting(self, worked: Worked, _: Connection) -> None:
+        """A replace not sent yet, looked at again; not under a stop."""
+        if worked.replace_waits is None:
+            return
+        placement, order, request = worked.replace_waits
+        if worked.ended:
+            worked.replace_waits = None
+            return
+        held = self.in_force(placement.account_id)
+        stopped = held is not None and held.value == ops.TRADING_INSTRUCTION_VALUE_STOP
+        if not stopped and not worked.cancel_sent:
+            await self._replace(placement, order, worked, request)
 
     async def _replaced(
         self,
@@ -1552,16 +1579,16 @@ class Trader(connectivity.Role):
                     await self._ask(connection, worked)
                 if worked.replacing is not None:
                     await self._replace_unanswered(connection, worked)
-            await self._take_transactions()
-            await self._replace_waiting()
-        # The lock is let go between, so a stop heard meanwhile comes first.
+        await self._by_holds(lambda _: self._take_transactions())
+        for worked in [w for w in self.working.values() if w.replace_waits is not None]:
+            if await self._by_holds(partial(self._replace_waiting, worked)) >= UNHEARD_MOST:
+                break
+        tried: set[str] = set()
+        await self._by_holds(lambda connection: self._retry_waiting(connection, tried))
+        stuck: set[str] = set()
+        await self._by_holds(lambda _: self._retry_rolls(stuck=stuck))
         async with self._turn():
-            connection = self._connection()
-            if connection is None:
-                return
-            await self._retry_waiting(connection)
-        async with self._turn():
-            await self._retry_rolls()
+            firsts = self._firsts()
             rolls = self._rolling.value.get("waiting_rolls") or []
             unanswered = [
                 each
@@ -1588,7 +1615,7 @@ class Trader(connectivity.Role):
                     for each in self._waiting.value
                     if each.get("type") == "ORDER_FILL"
                     and self._transaction_named(each) not in self._asked.fills
-                    and not self._behind(each)
+                    and not self._behind(each, firsts)
                 )
                 + sum(1 for roll in rolls if not roll.get("why") and not self._uncharged(roll)),
                 replaces_waiting=self._replaces_waiting(),
@@ -1624,8 +1651,8 @@ class Trader(connectivity.Role):
             self.shown.error = str(failure)
             log.warning("transactions not read: %s", failure)
             return False
-        for transaction in transactions:
-            if self._unheard >= UNHEARD_MOST:
+        for n, transaction in enumerate(transactions):
+            if self._unheard >= UNHEARD_MOST or (n and self._time_up()):
                 return False  # the book answers little now: the rest at the next read
             if self._full():
                 self._once(
@@ -1717,34 +1744,34 @@ class Trader(connectivity.Role):
             return placement_of_client(client)
         return f"{account}:{order_id}"
 
-    def _behind(self, transaction: Json) -> bool:
-        """Whether an earlier report of the same order still waits."""
-        return self._waits_before(
-            self._order_named(transaction), str(transaction.get("id") or "")
+    def _behind(self, transaction: Json, firsts: dict[str, int] | None = None) -> bool:
+        """Whether an earlier report of the same order still waits, `firsts`
+        where they are worked out already."""
+        first = (self._firsts() if firsts is None else firsts).get(
+            self._order_named(transaction)
         )
+        return first is not None and first < _txn(str(transaction.get("id") or ""))
 
-    def _charge_behind(self, charge: Json) -> bool:
+    def _charge_behind(self, charge: Json, firsts: dict[str, int] | None = None) -> bool:
         """Whether an earlier report of a charge's order still waits."""
         named = charge["placement"] or f"{charge['code']}:{charge['order']}"
-        return self._waits_before(named, charge["txn"])
+        first = (self._firsts() if firsts is None else firsts).get(named)
+        return first is not None and first < _txn(charge["txn"])
 
-    def _waits_before(self, named: str, transaction_id: str) -> bool:
-        """Whether a report of the order `named`, from a transaction before
-        this one, still waits: a fill or a cancel, or a charge."""
-        place = _txn(transaction_id)
-        return any(before < place for before in self._places(named))
-
-    def _places(self, named: str) -> list[int]:
-        """Where each report of the order `named` that waits stands."""
-        return [
-            _txn(str(each.get("id") or ""))
-            for each in self._waiting.value
-            if self._order_named(each) == named
-        ] + [
-            _txn(each["txn"])
-            for each in self._asked.charges.values()
-            if named in (each["placement"], f"{each['code']}:{each['order']}")
+    def _firsts(self) -> dict[str, int]:
+        """The transaction of each order's first report that waits: a fill or
+        a cancel, or a charge."""
+        waits = [
+            (self._order_named(each), str(each.get("id") or "")) for each in self._waiting.value
         ]
+        for each in self._asked.charges.values():
+            waits.append((each["placement"], each["txn"]))
+            waits.append((f"{each['code']}:{each['order']}", each["txn"]))
+        firsts: dict[str, int] = {}
+        for named, transaction_id in waits:
+            place = _txn(transaction_id)
+            firsts[named] = min(place, firsts.get(named, place))
+        return firsts
 
     async def _told(
         self, key: str, name: str, entry: Json, act: Callable[[], Awaitable[Any]]
@@ -2646,51 +2673,67 @@ class Trader(connectivity.Role):
         self._rolling.value["waiting_rolls"] = [each for each in waiting if each is not entry]
         self._rolling.save()
 
-    async def _retry_rolls(self, pairs: set[str] | None = None) -> None:
-        """The rolls kept, of `pairs` or of all, each pair's in order."""
-        stuck: set[str] = set()
+    async def _retry_rolls(
+        self, pairs: set[str] | None = None, stuck: set[str] | None = None
+    ) -> None:
+        """The rolls kept, of `pairs` or of all, each pair's in order, as far
+        as this hold's time goes; `stuck` names the pairs whose next waits."""
+        stuck = set() if stuck is None else stuck
+        begun = False
         for entry in list(self._rolling.value.get("waiting_rolls") or []):
             pair_key = entry["pair_key"]
             if pair_key in stuck or (pairs is not None and pair_key not in pairs):
                 continue
+            if begun and self._unheard < UNHEARD_MOST and self._time_up():
+                return
+            begun = True
             if self._unheard >= UNHEARD_MOST or not await self._roll(entry):
                 stuck.add(pair_key)
 
-    async def _retry_waiting(self, connection: Connection) -> None:
-        """What waits tried again, the least lately tried first, each order's
-        in OANDA's order, as far as the book answers."""
-        seen: set[str] = set()
-        while self._unheard < UNHEARD_MOST:
+    async def _retry_waiting(
+        self, connection: Connection, seen: set[str] | None = None
+    ) -> None:
+        """What waits tried again, but for those `seen`, the least lately
+        tried first, each order's in OANDA's order, as far as the book
+        answers and this hold's time goes."""
+        seen = set() if seen is None else seen
+        begun = False
+        while True:
+            firsts, charges = self._firsts(), self._asked.charges
             fills = {
                 self._transaction_named(each): each
                 for each in self._waiting.value
-                if not self._behind(each)
+                if not self._behind(each, firsts)
             }
-            charges = [
-                key
-                for key, each in self._asked.charges.items()
-                if not self._charge_behind(each)
-            ]
-            ready = [key for key in (*fills, *charges) if key not in seen]
+            kept = set(charges)
+            due = [key for key in charges if not self._charge_behind(charges[key], firsts)]
+            ready = [key for key in (*fills, *due) if key not in seen]
             if not ready:
                 return
-            turn = min(ready, key=lambda key: self._tried.get(key, 0))
-            seen.add(turn)
-            self._turns += 1
-            self._tried[turn] = self._turns
-            try:
-                if turn in fills:
-                    done = await self._again(connection, fills[turn])
-                else:
-                    done = await self._send_charge(turn)
-            except meridian.MeridianError as failed:
-                self._not_heard(failed)
-                log.warning("%s waits: %s", turn, said(failed))
-                continue
-            if done:
-                self._tried.pop(turn, None)
-            if done and turn in fills:
-                self._done_waiting(fills[turn])
+            for turn in sorted(ready, key=lambda key: self._tried.get(key, 0)):
+                if self._unheard >= UNHEARD_MOST or (begun and self._time_up()):
+                    return
+                if turn not in fills and turn not in charges:
+                    continue  # sent with a fill of this pass
+                begun = True
+                seen.add(turn)
+                self._turns += 1
+                self._tried[turn] = self._turns
+                try:
+                    if turn in fills:
+                        done = await self._again(connection, fills[turn])
+                    else:
+                        done = await self._send_charge(turn)
+                except meridian.MeridianError as failed:
+                    self._not_heard(failed)
+                    log.warning("%s waits: %s", turn, said(failed))
+                    continue
+                if done:
+                    self._tried.pop(turn, None)
+                if done and turn in fills:
+                    self._done_waiting(fills[turn])
+                if not kept.issuperset(charges):
+                    break  # one kept now may be its order's first
 
     async def _again(self, connection: Connection, transaction: Json) -> bool:
         """One waiting transaction tried again; True where it is done with."""

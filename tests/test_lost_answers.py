@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from collections.abc import Callable
 from decimal import Decimal
 from pathlib import Path
@@ -906,6 +907,171 @@ def replacing(rig: TradeRig, crq: str = "CRQ-1", **change: Any) -> ops.Placement
 
 def events(recorder: Recorder) -> list[int]:
     return [p.event for p in recorder.on("ReportPlacement")]
+
+
+def test_a_retry_of_many_waiting_fills_takes_no_time_to_speak_of(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """400 fills of a pair with no value date: every one is asked again."""
+    asked: list[Any] = []
+
+    def undated(params: Any) -> Any:
+        asked.append(params)
+        return not_held()
+
+    monkeypatch.setattr(trading, "HOLD_SECONDS", 1e9, raising=False)  # one hold does all
+
+    async def work() -> None:
+        rig = TradeRig(Recorder("oanda"), dates=undated)
+        await rig.started()
+        for _ in range(400):
+            rig.venue.in_the_app("EUR_USD", Decimal(1000))
+        await polled(rig)
+        asked.clear()
+        began = time.process_time()
+        await polled(rig)
+        assert len(asked) == 400
+        assert time.process_time() - began < 1
+        assert rig.trader.shown.waiting == 400
+
+    run(work())
+
+
+def test_slow_reads_of_the_book_let_a_stop_in_after_a_second_and_pass_none_by(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fills taken outside whose answer was lost each read the whole book: a
+    second's worth is done, a stop heard meanwhile comes next, then the rest."""
+    recorder = Recorder("oanda")
+    clock, held = [0.0], [0.0]
+    did: list[str] = []
+    due: list[str] = []
+    monkeypatch.setattr(trading, "monotonic", lambda: clock[0], raising=False)
+    slow = 0.4
+
+    async def work() -> None:
+        rig = TradeRig(recorder)
+        book = Book(rig)
+        await rig.started()
+        await placed(rig, ONE, quantity=f"{synthetic.WORKS}")
+        book.lost["ReportExecution"] = every
+        for _ in range(9):
+            rig.venue.in_the_app("EUR_USD", Decimal(1000))
+        for _ in range(4):
+            await polled(rig)
+        assert len(rig.trader._asked.fills) == 9
+        book.lost.clear()
+        due.extend(sorted(rig.trader._asked.fills, key=lambda each: rig.trader._tried[each]))
+        turn, cancel = rig.trader._turn, rig.venue.cancel
+        stops: list[asyncio.Task[None]] = []
+
+        @contextlib.asynccontextmanager
+        async def timed() -> Any:
+            async with turn():
+                began = clock[0]
+                yield
+                held.append(clock[0] - began)
+
+        def read(params: Any) -> Any:
+            clock[0] += slow
+            return rig._listed(params)
+
+        def reported(params: Any) -> Any:
+            did.append(params.venue_execution_id)
+            if not stops:
+                stop = rig.instruct(ops.TRADING_INSTRUCTION_VALUE_STOP)
+                stops.append(asyncio.create_task(stop))
+            return ops.ReportExecutionResult()
+
+        async def cancelled(*of: Any) -> Any:
+            did.append("stop")
+            return await cancel(*of)
+
+        monkeypatch.setattr(rig.trader, "_turn", timed)
+        monkeypatch.setattr(rig.venue, "cancel", cancelled)
+        recorder.answer("ListOrders", read)
+        recorder.answer("ReportExecution", reported)
+        await polled(rig)
+        await asyncio.gather(*stops)
+        assert rig.trader._asked.fills == {}, "each is done with in the one poll"
+
+    run(work())
+    assert clock[0] > 9 * slow and max(held) <= trading.HOLD_SECONDS + slow
+    assert did.index("stop") <= 3, "after a second's worth"
+    did.remove("stop")
+    assert did == due, "each once, the least lately tried first"
+
+
+def test_a_poll_whose_holds_do_one_report_each_leaves_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Transactions, waiting fills and rolls all go on at the next hold."""
+    monkeypatch.setattr(trading, "HOLD_SECONDS", 0)
+    dates: dict[str, Any] = {"read": spot_of}
+
+    async def work() -> None:
+        rig = TradeRig(Recorder("oanda"), dates=lambda p: dates["read"](p))
+        book = Book(rig)
+        await rig.started()
+        await placed(rig, ONE)
+        await placed(rig, TWO)
+        await polled(rig)
+        dates["read"] = lambda _: not_held()
+        for _ in range(5):
+            rig.venue.in_the_app("EUR_USD", Decimal(1000))
+        rig.venue.roll()
+        take, turn, taken = rig.trader.take, rig.trader._turn, [0]
+
+        def held() -> Any:
+            taken.append(0)
+            return turn()
+
+        async def counted(*transaction: Any) -> None:
+            taken[-1] += 1
+            await take(*transaction)
+
+        monkeypatch.setattr(rig.trader, "_turn", held)
+        monkeypatch.setattr(rig.trader, "take", counted)
+        await polled(rig)
+        assert max(taken) == 1 and sum(taken) > 5
+        assert rig.trader.shown.waiting == 6, "five fills and the pair's roll"
+        dates["read"] = spot_of
+        await polled(rig)
+        assert len(book.fills()) == 7 and len(book.charges()) == 7
+        assert len(book.recorded["ReportValueDateRoll"]) == 1
+        assert rig.trader.shown.waiting == rig.trader.shown.unanswered == 0
+
+    run(work())
+
+
+def test_a_charge_a_retried_fill_makes_is_not_overtaken_by_its_orders_next() -> None:
+    """Outside, a fill closes ONE's trade; ONE's next part follows. Both wait
+    for a date, then the charge the first makes on ONE is not answered."""
+    dates: dict[str, Any] = {"read": spot_of}
+
+    async def work() -> None:
+        rig = TradeRig(Recorder("oanda"), dates=lambda p: dates["read"](p))
+        book = Book(rig)
+        await rig.started()
+        await placed(rig, ONE)
+        await polled(rig)
+        dates["read"] = lambda _: not_held()
+        closed = [{"tradeID": trade_of(rig), "units": "-10000", "financing": "-0.25"}]
+        rig.venue._add(
+            "ORDER_FILL", rig.venue._clock.text(), orderID="9000", instrument="EUR_USD",
+            units="-10000", fullVWAP="1.08000", price="1.08000", tradesClosed=closed,
+        )  # fmt: skip
+        partly_filled(rig)
+        await polled(rig)
+        dates["read"] = spot_of
+        book.lost["ReportCharge"] = every
+        await polled(rig)
+        assert book.fills() == [ONE, ""] and book.charges() == [ONE]
+        book.lost.clear()
+        await polled(rig)
+        assert book.fills() == [ONE, "", ONE] and book.charges() == [ONE]
+
+    run(work())
 
 
 # ── A replacement's quantity ────────────────────────────────────────────────
