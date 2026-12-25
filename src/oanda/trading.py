@@ -1657,11 +1657,11 @@ class Trader(connectivity.Role):
         )
 
     async def _told(
-        self, name: str, entry: Json, act: Callable[[], Awaitable[Any]]
+        self, key: str, name: str, entry: Json, act: Callable[[], Awaitable[Any]]
     ) -> tuple[str, Any]:
-        """A report sent, from the terms kept of it: what became of it, and
-        the book's answer where it gave one. Nothing is raised; why it waits
-        is noted on its entry."""
+        """A report sent under its key, from the terms kept of it: what
+        became of it, and the book's answer where it gave one. Nothing is
+        raised; why it waits is noted on its entry."""
         token = READ_DEADLINE.set(BOOK_SECONDS)
         try:
             return HELD, await act()
@@ -1671,7 +1671,7 @@ class Trader(connectivity.Role):
                 log.warning("%s: held by the book already: %s", name, why)
             elif outcome == REFUSED:
                 log.error("%s: refused by the book for good, set aside: %s", name, why)
-                self._asked.set_aside(name, why, self._now().isoformat(), entry)
+                self._asked.set_aside(key, name, why, self._now().isoformat(), entry)
             else:
                 if not entry.get("why"):
                     log.warning("%s: not answered, sent again each poll: %s", name, why)
@@ -1811,17 +1811,26 @@ class Trader(connectivity.Role):
         worked = self.working.get(entry["placement"])
         outcome, done = HELD, None
         if worked is None or entry["execution"] not in worked.executions:
-            outcome, done = await self._told(name, entry, lambda: self._send_fill(entry))
+            key = f"fill:{entry['execution']}"
+            outcome, done = await self._told(key, name, entry, lambda: self._send_fill(entry))
         if outcome == WAITS:
             self._asked.save()
             if not retried:
                 self._wait(fill)
             return False
         if outcome == REFUSED:
-            held = self._rolling.value.get("held_charges", {}).pop(_opened(fill), [])
-            if held:
-                log.error("%s: its trade's financing is not charged either: %s", name, held)
-                self._rolling.save()
+            opened = _opened(fill)
+            if opened:
+                # Its trade's financing, held till now and each later day's,
+                # is on no fill in the book: set aside too (`_financed`).
+                self._trades.value.setdefault("refused", {})[
+                    execution_id(entry["code"], opened)
+                ] = entry["execution"]
+                self._trades.save()
+                await self._charge_held(connection, opened)
+            # The trades it closed may be other fills', which the book holds.
+            raw = self.plugin.raw_record(entry["raw"])
+            await self._closing_charges(connection, fill, entry["txn"], entry["at_ns"], raw)
         elif entry["placement"]:
             await self._own_booked(connection, worked, fill, entry, done)
         else:
@@ -2193,9 +2202,10 @@ class Trader(connectivity.Role):
         placement whose fill opened it, its key (`<transaction>:<trade>`)
         returned, whether or not it is answered yet; on no placement for a
         trade a venue-originated fill opened, kept unplaced until an accept
-        (W11.12); held while the trade's opening fill waits; none for a trade
-        no fill it reported opened (the account's history). OANDA's amount
-        signed as a fee is: paid positive."""
+        (W11.12); held while the trade's opening fill waits; set aside where
+        the book refused that fill; none for a trade no fill it reported
+        opened (the account's history). OANDA's amount signed as a fee is:
+        paid positive."""
         key = f"{transaction_id}:{trade_id}"
         charged: list[str] = self._trades.value.setdefault("charged", [])
         placement_id = (self._trades.value.get("trades") or {}).get(trade_id)
@@ -2240,6 +2250,20 @@ class Trader(connectivity.Role):
                 day=day,
                 raw=raw.key,
             )
+            return ""
+        refused = (self._trades.value.get("refused") or {}).get(
+            execution_id(connection.code, trade_id)
+        )
+        if refused:
+            name = f"{connection.code}: financing {key}"
+            why = f"the book refused the fill {refused}, which opened its trade"
+            log.error("%s: not charged, set aside: %s", name, why)
+            entry = {"of": key, "amount": amount, "currency": self.home, "day": day}
+            at = self._now().isoformat()
+            self._asked.set_aside(
+                f"charge:{connection.code}:{key}", name, why, at, {**entry, "raw": raw.key}
+            )
+            self._asked.save()
             return ""
         if trade_id and any(_opened(fill) == trade_id for fill in self._waiting.value):
             waits: list[Json] = self._rolling.value.setdefault("held_charges", {}).setdefault(
@@ -2306,6 +2330,7 @@ class Trader(connectivity.Role):
         entry = self._asked.charges[key]
         amount = meridian.Money(Decimal(entry["amount"]), entry["currency"])
         outcome, done = await self._told(
+            key,
             f"{entry['placement'] or entry['order']}: financing {entry['of']}",
             entry,
             lambda: self.report_charge(
@@ -2464,10 +2489,14 @@ class Trader(connectivity.Role):
         to, froms = asked["to"], asked["froms"]
         for n, from_date in enumerate(froms):
             ids = asked["charge_ids"] if n == len(froms) - 1 else []
+            key = entry.get("key") or f"roll:{held['code']}:{entry['txn']}:{held['pair']}"
+            key = f"{key}:{from_date}"
             outcome, _ = await self._told(
-                f"{held['code']}: OANDA's roll {entry['txn']} of {held['pair']}",
+                key,
+                f"{held['code']}: OANDA's roll {entry['txn']} of {held['pair']} "
+                f"from {from_date}",
                 entry,
-                lambda from_date=from_date, ids=ids: self.report_value_date_roll(  # type: ignore[misc]
+                lambda key=key, from_date=from_date, ids=ids: self.report_value_date_roll(  # type: ignore[misc]
                     venue_account_code=str(held["code"]),
                     pair_instrument_ids=[str(held["base"]), str(held["quote"])],
                     from_value_date=from_date,
@@ -2476,10 +2505,7 @@ class Trader(connectivity.Role):
                     rolled_at_ns=at_ns,
                     charge_ids=ids,
                     raw_record=self.plugin.raw_record(str(entry["raw"])),
-                    idempotency_key=str(
-                        entry.get("key") or f"roll:{held['code']}:{entry['txn']}:{held['pair']}"
-                    )
-                    + f":{from_date}",
+                    idempotency_key=key,
                 ),
             )
             if outcome == WAITS:
@@ -2567,6 +2593,7 @@ class Trader(connectivity.Role):
             pid, answer = str(transaction["placement"]), transaction["answer"]
             key = f"change:{pid}:{transaction['id']}:{answer['raw']}"
             outcome, _ = await self._told(
+                key,
                 f"{pid}: a change's answer",
                 transaction,
                 lambda: self._send_change(pid, answer, key),

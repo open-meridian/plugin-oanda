@@ -84,8 +84,14 @@ class Asked:
     def refused_count(self) -> int:
         return int(self._kept.value.get("refused_count") or 0)
 
-    def set_aside(self, name: str, why: str, at: str, entry: Json) -> None:
-        """A report the book refused for good, kept with its terms."""
-        self.refused.append({"name": name, "why": why, "at": at, "asked": dict(entry)})
+    def set_aside(self, key: str, name: str, why: str, at: str, entry: Json) -> None:
+        """A report the book refused for good, or that cannot be made, kept
+        with its terms, once by its key: a stop before what waited is done
+        with has it told again."""
+        if any(each.get("key") == key for each in self.refused):
+            return
+        self.refused.append(
+            {"key": key, "name": name, "why": why, "at": at, "asked": dict(entry)}
+        )
         del self.refused[:-REFUSED_KEPT]
         self._kept.value["refused_count"] = self.refused_count + 1

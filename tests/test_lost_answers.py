@@ -642,3 +642,73 @@ def test_a_stop_during_an_accept_loses_no_charge_and_no_roll() -> None:
         assert len(rolled.charge_ids) == 3
 
     run(work())
+
+
+# ── A refused fill, and other trades' financing ─────────────────────────────
+
+SOURCE_CHANGED = sidecar_pb2.REFUSAL_REASON_EXECUTION_ID_SOURCE_CHANGED
+
+
+def trade_of(rig: TradeRig) -> str:
+    """The trade the account's last fill opened."""
+    fills = [t for t in rig.venue.transactions() if t["type"] == "ORDER_FILL"]
+    return str(fills[-1]["tradeOpened"]["tradeID"])
+
+
+def test_a_refused_fill_still_charges_the_trades_in_the_book_it_closes() -> None:
+    async def work() -> None:
+        rig = TradeRig(Recorder("oanda"))
+        book = Book(rig)
+        await rig.started()
+        await placed(rig, ONE)
+        await polled(rig)
+        one = trade_of(rig)
+        book.refused["ReportExecution"] = (of(TWO), SOURCE_CHANGED)
+        await placed(rig, TWO)
+        await polled(rig)
+        two = trade_of(rig)
+        assert one != two
+        book.refused["ReportExecution"] = (of(""), SOURCE_CHANGED)
+        closed = [{"tradeID": t, "units": "-10000", "financing": "-0.25"} for t in (one, two)]
+        rig.venue._add(
+            "ORDER_FILL", rig.venue._clock.text(), orderID="9000", instrument="EUR_USD",
+            units="-20000", fullVWAP="1.08000", price="1.08000", tradesClosed=closed,
+        )  # fmt: skip
+        await polled(rig)
+        assert book.charges() == [ONE], "the trade in the book is charged"
+        shown = rig.trader.shown
+        assert shown.refused == 3, "both fills, and the financing of the one not in the book"
+        assert shown.unanswered == 0
+
+    run(work())
+
+
+@pytest.mark.parametrize("outside", [False, True])
+def test_the_financing_of_a_refused_fills_trade_is_shown(outside: bool) -> None:
+    """Held while the fill waited for its value date, and each later day's."""
+    dates: dict[str, Any] = {"read": lambda _: not_held()}
+
+    async def work() -> None:
+        rig = TradeRig(Recorder("oanda"), dates=lambda p: dates["read"](p))
+        book = Book(rig)
+        await rig.started()
+        if outside:
+            rig.venue.in_the_app("EUR_USD", Decimal(2000))
+        else:
+            await placed(rig, ONE)
+        await polled(rig)
+        trade = trade_of(rig)
+        rig.venue.roll()
+        await polled(rig)
+        dates["read"] = spot_of
+        book.refused["ReportExecution"] = (every, SOURCE_CHANGED)
+        await polled(rig)
+        assert rig.trader.shown.refused == 2, "the fill, and the financing held for it"
+        await restarted(rig)
+        rig.venue.roll()
+        await polled(rig)
+        assert rig.trader.shown.refused == 3, "and the next day's"
+        assert f":{trade}" in rig.trader.shown.refused_last
+        assert book.charges() == []
+
+    run(work())
