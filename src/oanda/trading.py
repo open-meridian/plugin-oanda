@@ -1901,14 +1901,22 @@ class Trader(connectivity.Role):
             charges = await self._charge_held(connection, opened)
         raw = self.plugin.raw_record(entry["raw"])
         await self._closing_charges(connection, fill, entry["txn"], int(entry["at_ns"]), raw)
-        # A fill booked after OANDA rolled its pair: caught up (W11.25).
-        await self._catch_up(
-            pair_key,
-            entry["date"],
-            entry["txn"],
-            charges,
-            f"catch-up:{entry['code']}:{entry['txn']}",
-        )
+        # A fill booked after OANDA rolled its pair: caught up (W11.25). Once
+        # for each fill: its date or roll is saved with the note of it, so a
+        # stop before the fill is done with adds neither again.
+        followed: list[str] = self._rolling.value.setdefault("followed", [])
+        if entry["execution"] not in followed:
+            followed.append(entry["execution"])
+            del followed[:-KEPT_MOST]
+            self._catch_up(
+                pair_key,
+                entry["date"],
+                entry["txn"],
+                charges,
+                f"catch-up:{entry['code']}:{entry['txn']}",
+            )
+            self._rolling.save()
+        await self._retry_rolls({pair_key})
 
     def _terms(self, fill: Json) -> tuple[Decimal, Decimal | None, int]:
         """A fill's units (signed as OANDA signs them), price and moment."""
@@ -2080,25 +2088,25 @@ class Trader(connectivity.Role):
             return True
         pid = placement.placement_id
         groups: dict[tuple[str, str], tuple[str, list[str]]] = {}
-        for order_id in named:
+        new = [o for o in named if not self._originals[o].get("adopted")]
+        kept: list[str] = []
+        for order_id in new:
             held = self._originals[order_id]
-            if held.get("adopted"):
-                continue
-            held["adopted"] = pid
             if held.get("trade"):
                 self._trades.value.setdefault("trades", {})[held["trade"]] = pid
             again: list[str] = []
-            self._trades.save()
             for charge in held.get("charges") or []:
-                await self._charge(
-                    of=charge["key"],
-                    code=str(held["code"]),
-                    placement_id=pid,
-                    order=pid,
-                    amount=charge["amount"],
-                    currency=charge["currency"],
-                    day=charge["day"],
-                    raw=charge["raw"],
+                kept.append(
+                    self._keep_charge(
+                        of=charge["key"],
+                        code=str(held["code"]),
+                        placement_id=pid,
+                        order=pid,
+                        amount=charge["amount"],
+                        currency=charge["currency"],
+                        day=charge["day"],
+                        raw=charge["raw"],
+                    )
                 )
                 again.append(charge["key"])
             pair_key = self._booked_pair(
@@ -2110,12 +2118,20 @@ class Trader(connectivity.Role):
                 first = str(held["txn"])
             groups[group] = (first, collected + again)
             log.info("%s: OANDA's order %s accepted to %s", connection.code, order_id, pid)
+        if not new:
+            return True
+        # Every charge and roll is kept before the accept is noted as taken,
+        # and only then is any sent: a stop anywhere here loses none.
+        self._asked.save()
         self._trades.save()
+        for (pair_key, value_date), (first, charges) in groups.items():
+            self._catch_up(pair_key, value_date, first, charges, f"catch-up:{pid}:{value_date}")
+        for order_id in new:
+            self._originals[order_id]["adopted"] = pid
         self._rolling.save()
-        for (pair_key, value_date), (first, charge_ids) in groups.items():
-            await self._catch_up(
-                pair_key, value_date, first, charge_ids, f"catch-up:{pid}:{value_date}"
-            )
+        for key in kept:
+            await self._send_unless_behind(key)
+        await self._retry_rolls({pair_key for pair_key, _ in groups})
         return True
 
     # ── Financing, and the value-date roll (contract v23) ───────────────
@@ -2127,7 +2143,7 @@ class Trader(connectivity.Role):
         transaction_id = str(financing.get("id") or "")
         raw = self._keep(connection, [call(STREAMED, financing, transaction_id)], "financing")
         rolls: dict[str, Json] = self._rolling.value.setdefault("rolls", {})
-        rolled: list[tuple[str, list[str]]] = []
+        rolled: dict[str, list[str]] = {}
         for position in financing.get("positionFinancings") or []:
             if not isinstance(position, dict) or not position.get("instrument"):
                 continue
@@ -2149,10 +2165,9 @@ class Trader(connectivity.Role):
                         charges.append(charged)
             pair_key = _pair_key(connection.code, str(position["instrument"]))
             rolls[pair_key] = {"txn": transaction_id, "at_ns": at_ns, "raw": raw.key}
-            rolled.append((pair_key, charges))
-        self._rolling.save()
-        for pair_key, charges in rolled:
-            await self._roll(
+            rolled[pair_key] = charges
+        for pair_key, charges in rolled.items():
+            self._keep_roll(
                 {
                     "pair_key": pair_key,
                     "txn": transaction_id,
@@ -2162,6 +2177,8 @@ class Trader(connectivity.Role):
                     "raw": raw.key,
                 }
             )
+        self._rolling.save()
+        await self._retry_rolls(set(rolled))
 
     async def _financed(
         self,
@@ -2241,7 +2258,19 @@ class Trader(connectivity.Role):
                 self._rolling.save()
         return ""
 
-    async def _charge(
+    async def _charge(self, **terms: str) -> None:
+        """A charge kept, then sent unless an earlier report of its order
+        waits."""
+        key = self._keep_charge(**terms)
+        self._asked.save()
+        await self._send_unless_behind(key)
+
+    async def _send_unless_behind(self, key: str) -> None:
+        kept = self._asked.charges.get(key)
+        if kept is not None and not self._waits_before(kept["order"], kept["txn"]):
+            await self._send_charge(key)
+
+    def _keep_charge(
         self,
         *,
         of: str,
@@ -2252,11 +2281,11 @@ class Trader(connectivity.Role):
         currency: str,
         day: str,
         raw: str,
-    ) -> None:
-        """A charge kept, then sent unless an earlier report of its order
-        waits. Its key is the account's, OANDA's transaction's, the trade's
-        and the placement's (none before an accept), so however often it is
-        asked the book records it once."""
+    ) -> str:
+        """A charge's terms, to be saved before it is sent, and its key: the
+        account's, OANDA's transaction's, the trade's and the placement's
+        (none before an accept), so however often it is asked the book
+        records it once."""
         key = f"charge:{code}:{of}:{placement_id}"
         if key not in self._asked.charges:
             self._asked.charges[key] = {
@@ -2270,9 +2299,7 @@ class Trader(connectivity.Role):
                 "raw": raw,
                 "since": self._now().isoformat(),
             }
-            self._asked.save()
-        if not self._waits_before(order, of.split(":", 1)[0]):
-            await self._send_charge(key)
+        return key
 
     async def _send_charge(self, key: str) -> bool:
         """A kept charge sent from its terms; True where it is done with."""
@@ -2347,7 +2374,7 @@ class Trader(connectivity.Role):
         self._rolling.save()
         return key
 
-    async def _catch_up(
+    def _catch_up(
         self,
         pair_key: str,
         from_date: str,
@@ -2358,14 +2385,14 @@ class Trader(connectivity.Role):
         """Lines a fill booked at `from_date`: where OANDA's latest roll of
         the pair followed the fill, a catch-up roll from that date to the
         date read's answer for the roll's moment (W11.25, approved
-        2026-10-13); otherwise the date is held as the pair's."""
+        2026-10-13); otherwise the date is held as the pair's. Kept, for its
+        caller to save and send."""
         roll = (self._rolling.value.get("rolls") or {}).get(pair_key)
         if roll is None or _txn(str(roll["txn"])) <= _txn(fill_transaction):
             held = self._rolling.value["pairs"][pair_key]
             held["dates"] = sorted(set(held["dates"]) | {from_date})
-            self._rolling.save()
             return
-        await self._roll(
+        self._keep_roll(
             {
                 "pair_key": pair_key,
                 "txn": roll["txn"],
@@ -2378,27 +2405,28 @@ class Trader(connectivity.Role):
             }
         )
 
-    async def _roll(self, entry: Json, retried: bool = False) -> bool:
-        """One value-date roll (W11.25): the pending lines this instance's
-        fills and rolls left on each earlier date in the pair, moved to the
-        date read's answer for the roll's moment, never a date worked out
-        here. A catch-up names its own from date. Kept waiting, in order,
-        while the date read answers none; True where done."""
+    def _keep_roll(self, entry: Json) -> None:
+        """A roll put with those that wait, once, for its caller to save
+        before it is sent."""
         waiting: list[Json] = self._rolling.value.setdefault("waiting_rolls", [])
+        same = ("pair_key", "txn", "from", "key")
+        if all(any(each.get(k) != entry.get(k) for k in same) for each in waiting):
+            waiting.append(entry)
+
+    async def _roll(self, entry: Json) -> bool:
+        """One kept value-date roll (W11.25): the pending lines this
+        instance's fills and rolls left on each earlier date in the pair,
+        moved to the date read's answer for the roll's moment, never a date
+        worked out here. A catch-up names its own from date. True where done,
+        and no longer kept; it stays, in order, while the date read answers
+        none or the book does not answer."""
         held = (self._rolling.value.get("pairs") or {}).get(entry["pair_key"])
         catching_up = bool(entry.get("from"))
         if held is None or not (catching_up or held.get("dates")):
+            self._roll_done(entry)
             return True
-        if not retried and any(each["pair_key"] == entry["pair_key"] for each in waiting):
-            # An earlier roll of the pair waits: this one follows it.
-            waiting.append(entry)
-            self._rolling.save()
-            return False
         if self._uncharged(entry):
             # It names its charges: it follows once the book has answered them.
-            if not retried:
-                waiting.append(entry)
-                self._rolling.save()
             return False
         at_ns = int(entry["at_ns"])
         dates = set(held["dates"])
@@ -2406,9 +2434,6 @@ class Trader(connectivity.Role):
         if asked is None:
             answer = await self._value_date(str(held["base"]), str(held["quote"]), at_ns)
             if answer is None:
-                if not retried:
-                    waiting.append(entry)
-                    self._rolling.save()
                 self._once(
                     f"roll:{entry['txn']}:{entry['pair_key']}:{entry.get('from', '')}",
                     f"{held['code']}: no value date yet for OANDA's roll of {held['pair']} at "
@@ -2424,7 +2449,8 @@ class Trader(connectivity.Role):
                 # pending any more: OANDA held no trade there to roll.
                 day = moments.trading_day(at_ns).isoformat()
                 froms = sorted(d for d in dates if day < d < to)
-            asked = {
+            # Saved before it is sent: sent again as it was, after a stop too.
+            asked = entry["asked"] = {
                 "to": to,
                 "froms": froms,
                 "basis": _basis_kept(answer.basis),
@@ -2434,6 +2460,7 @@ class Trader(connectivity.Role):
                     else list(entry["charge_ids"])
                 ),
             }
+            self._rolling.save()
         to, froms = asked["to"], asked["froms"]
         for n, from_date in enumerate(froms):
             ids = asked["charge_ids"] if n == len(froms) - 1 else []
@@ -2456,11 +2483,8 @@ class Trader(connectivity.Role):
                 ),
             )
             if outcome == WAITS:
-                # Sent again as it was: the dates before it are answered from
-                # the book under their own keys.
-                entry["asked"] = asked
-                if not retried:
-                    waiting.append(entry)
+                # The dates before it are answered from the book again, under
+                # their own keys.
                 self._rolling.save()
                 return False
             if outcome == REFUSED:
@@ -2473,25 +2497,26 @@ class Trader(connectivity.Role):
                 {to} if froms else set()
             )
         held["dates"] = sorted(dates)
-        self._rolling.save()
+        self._roll_done(entry)
         return True
 
-    async def _retry_rolls(self) -> None:
-        waiting = list(self._rolling.value.get("waiting_rolls") or [])
-        if not waiting:
-            return
-        kept: list[Json] = []
-        self._unheard = 0
-        for entry in waiting:
-            follows = any(each["pair_key"] == entry["pair_key"] for each in kept)
-            if (
-                follows
-                or self._unheard >= UNHEARD_MOST
-                or not await self._roll(entry, retried=True)
-            ):
-                kept.append(entry)
-        self._rolling.value["waiting_rolls"] = kept
+    def _roll_done(self, entry: Json) -> None:
+        """A roll no longer kept, saved with the dates it left."""
+        waiting = self._rolling.value.get("waiting_rolls") or []
+        self._rolling.value["waiting_rolls"] = [each for each in waiting if each is not entry]
         self._rolling.save()
+
+    async def _retry_rolls(self, pairs: set[str] | None = None) -> None:
+        """The rolls kept, of `pairs` or of all, each pair's in order."""
+        if pairs is None:
+            self._unheard = 0
+        stuck: set[str] = set()
+        for entry in list(self._rolling.value.get("waiting_rolls") or []):
+            pair_key = entry["pair_key"]
+            if pair_key in stuck or (pairs is not None and pair_key not in pairs):
+                continue
+            if self._unheard >= UNHEARD_MOST or not await self._roll(entry):
+                stuck.add(pair_key)
 
     async def _retry_waiting(self, connection: Connection) -> None:
         """What waits tried again, the least lately tried first, each order's

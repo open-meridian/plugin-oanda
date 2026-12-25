@@ -596,3 +596,49 @@ def test_an_0_11_1_folder_with_a_fill_and_a_roll_waiting_is_read_as_it_is(
         assert book.fills() == [ONE] and rig.kept["waiting"].value == []
 
     run(work())
+
+
+# ── A stop, and what follows it ─────────────────────────────────────────────
+
+
+class Stopped(BaseException):
+    """The process stopped: nothing after it runs."""
+
+
+def stops(book: Book, row: str, after: int) -> None:
+    """The process stops once the book recorded `after` more acts on `row`,
+    before it hears the answer."""
+    recorded, ends = book.recorded[row], len(book.recorded[row]) + after
+
+    def stopping(_: Any) -> bool:
+        if len(recorded) >= ends:
+            book.lost.pop(row)
+            raise Stopped
+        return False
+
+    book.lost[row] = stopping
+
+
+def test_a_stop_during_an_accept_loses_no_charge_and_no_roll() -> None:
+    async def work() -> None:
+        rig = TradeRig(Recorder("oanda"))
+        book = Book(rig)
+        await rig.started()
+        order_id = rig.venue.in_the_app("EUR_USD", Decimal(2000))
+        await polled(rig)
+        for _ in range(3):
+            rig.venue.roll()
+            await polled(rig)
+        made = placement(ACC, venue_order_id=order_id, filled=True)
+        rig.holds(made)
+        stops(book, "ReportCharge", 2)
+        with pytest.raises(Stopped):
+            await rig.hear(made)
+        await restarted(rig, made)
+        await polled(rig)
+        await polled(rig)
+        assert book.charges().count(ACC) == 3
+        (rolled,) = book.recorded["ReportValueDateRoll"]
+        assert len(rolled.charge_ids) == 3
+
+    run(work())
