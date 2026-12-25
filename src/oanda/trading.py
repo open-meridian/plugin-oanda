@@ -279,8 +279,8 @@ def _number(value: Any) -> Decimal | None:
 
 
 def execution_id(account_id: str, transaction_id: str) -> str:
-    """A fill's derived execution ID: the account and the fill's transaction
-    ID, the same however often it is read (requirement 33)."""
+    """A fill's execution ID: the account and OANDA's own ID of the fill's
+    transaction, the same however often it is read (requirement 33)."""
     return f"{account_id}:{transaction_id}"
 
 
@@ -1514,6 +1514,7 @@ class Trader(connectivity.Role):
             placement_id=worked.placement_id,
             venue_account_code=worked.code,
             venue_execution_id=venue_id,
+            execution_id_source=ops.EXECUTION_ID_SOURCE_VENUE,
             kind=ops.EXECUTION_KIND_VENUE_REPORTED,
             source=ops.EXECUTION_SOURCE_PRIMARY,
             quantity=abs(units),
@@ -1525,7 +1526,7 @@ class Trader(connectivity.Role):
             settlement_date_basis=basis_of(settles.basis),
             fees=self._fees(fill),
             raw_record=raw,
-            idempotency_key=f"fill:{venue_id}",
+            idempotency_key=f"fill:{ops.FINALITY_LEVEL_FINAL}:{venue_id}",
         )
         execution = getattr(done, "execution", None)
         worked.executions[venue_id] = str(getattr(execution, "execution_id", "") or "")
@@ -1651,6 +1652,7 @@ class Trader(connectivity.Role):
             venue_order_id=order_id,
             venue_client_order_id=client,
             venue_execution_id=venue_id,
+            execution_id_source=ops.EXECUTION_ID_SOURCE_VENUE,
             kind=ops.EXECUTION_KIND_VENUE_REPORTED,
             source=ops.EXECUTION_SOURCE_PRIMARY,
             quantity=abs(units),
@@ -1662,7 +1664,7 @@ class Trader(connectivity.Role):
             settlement_date_basis=basis_of(settles.basis),
             fees=self._fees(fill),
             raw_record=raw,
-            idempotency_key=f"fill:{venue_id}",
+            idempotency_key=f"fill:{ops.FINALITY_LEVEL_FINAL}:{venue_id}",
         )
         opened = _opened(fill)
         self._originals[order_id] = {

@@ -287,6 +287,14 @@ class _Connectivity:
             if mapping.connectivity_instance_id == self.me and mapping.venue_account_code
         )
 
+    def _scope(self) -> Any:
+        """The account scope, which Trading reads for the account a code is
+        mapped to (SDK 0.39.0), and so for a pause or a stop on it."""
+        return self._held.links.scope
+
+    def in_force(self, account_id: str) -> Any:
+        return self._trader.in_force(account_id)
+
     async def enable(self, code: str, why: Mapping[str, Any]) -> None:
         current = self._current(code)
         if current is None:

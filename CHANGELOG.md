@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- SDK 0.40.1: Connection's Trading shows a pause or a stop in force on the account.
+- This plugin has its own trading code: the SDK's fixes to its `Trader` are not in it. Fills state that their ID is OANDA's.
+- The README lists the trading code's known limits. Use practice accounts only.
+
 ## 0.11.1
 
 - Fixed: a fill or roll waiting for its value date is reported once the deployment holds the pair's spot rule; before, it waited for ever.
