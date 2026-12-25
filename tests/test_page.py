@@ -268,6 +268,6 @@ def test_connection_shows_the_reports_not_answered_and_those_refused() -> None:
         refused_last="PLC-1: fill 101-001-0000000-001:18: refused",
     )
     shown = client.get("/", "admin", tab="trading").body
-    assert "2 reports are not answered by the book" in shown and "2026-10-13T15:00" in shown
+    assert "2 reports wait for the book's answer" in shown and "2026-10-13T15:00" in shown
     assert "1 replace waits, not sent to OANDA" in shown
     assert "1 report was refused by the book for good" in shown and "PLC-1: fill" in shown

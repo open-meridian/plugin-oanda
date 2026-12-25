@@ -206,7 +206,9 @@ is rejected `unsupported`, nothing sent.
   OANDA takes no execution acknowledgement, and the catalogue says so.
 - **An unanswered send** is resolved by asking OANDA for the order by its
   client ID. It is never sent again.
-- **Cancel and replace** are taken from the placement's change requests.
+- **Cancel and replace** are taken from the placement's change requests. A
+  replace asks OANDA only for what is not filled yet, and waits while that is
+  not known.
 - **Pause** and **stop**: a queued order is held. An order whose cancel was
   asked while it was held is still sent when trading resumes. A stop cancels
   working orders once, when it is heard: one in force at start, an order
