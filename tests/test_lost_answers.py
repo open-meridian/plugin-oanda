@@ -23,6 +23,7 @@ from meridian.v1 import sidecar_pb2
 from oanda import synthetic, trading
 from oanda.asked import REFUSED_MOST
 from oanda.connection import Connection
+from oanda.kept import Kept
 from oanda.trading import execution_id
 
 from rigs import ACCOUNT, TradeRig, asking, decimal, money, not_held, placement, spot_of
@@ -1041,3 +1042,224 @@ def test_a_replace_waits_while_what_is_filled_is_not_known(
         assert rig.trader.shown.replaces_waiting == 0
 
     run(work())
+
+
+# ── A stop at every step ────────────────────────────────────────────────────
+
+
+class Steps:
+    """The process stopped at its `at`-th step, once: a file written, or an
+    act the book recorded whose answer is not heard."""
+
+    def __init__(self, at: int) -> None:
+        self.at, self.taken, self.on = at, 0, False
+
+    def __call__(self, _: Any = None) -> bool:
+        if self.on:
+            self.taken += 1
+            if self.taken == self.at:
+                self.on = False
+                raise Stopped
+        return False
+
+
+async def _an_accept(rig: TradeRig, book: Book) -> None:
+    """A fill of its own and one from OANDA's app, a roll, the accept of the
+    second, another roll, and a fill closing the first's trade."""
+    held = placement(ONE)
+    rig.holds(held)
+    await rig.hear(held)
+    order_id = rig.venue.in_the_app("EUR_USD", Decimal(2000))
+    await rig.trader.poll()
+    trade = trade_of(rig)
+    rig.venue.roll()
+    await rig.trader.poll()
+    made = placement(ACC, venue_order_id=order_id, filled=True)
+    rig.holds(placement(ONE, filled=True), made)
+    await rig.hear(made)
+    rig.venue.roll()
+    await rig.trader.poll()
+    rig.venue._add(
+        "ORDER_FILL", rig.venue._clock.text(), orderID="9000", instrument="EUR_USD",
+        units="-2000", fullVWAP="1.08000", price="1.08000",
+        tradesClosed=[{"tradeID": trade, "units": "-2000", "financing": "-0.25"}],
+    )  # fmt: skip
+    await rig.trader.poll()
+
+
+async def _a_refused_fill(rig: TradeRig, book: Book) -> None:
+    """A fill the book refuses, which closed another's trade, and a roll."""
+    held = placement(ONE)
+    rig.holds(held)
+    await rig.hear(held)
+    await rig.trader.poll()
+    trade = trade_of(rig)
+    book.refused["ReportExecution"] = (of(""), SOURCE_CHANGED)
+    rig.venue._add(
+        "ORDER_FILL", rig.venue._clock.text(), orderID="9000", instrument="EUR_USD",
+        units="-2000", fullVWAP="1.08000", price="1.08000",
+        tradesClosed=[{"tradeID": trade, "units": "-2000", "financing": "-0.25"}],
+        tradeOpened={"tradeID": "9001", "units": "-1"},
+    )  # fmt: skip
+    await rig.trader.poll()
+    rig.venue._add(
+        "DAILY_FINANCING", rig.venue._clock.text(), positionFinancings=[{
+            "instrument": "EUR_USD", "financing": "-0.5", "openTradeFinancings": [
+                {"tradeID": trade, "financing": "-0.25"},
+                {"tradeID": "9001", "financing": "-0.25"},
+            ],
+        }],
+    )  # fmt: skip
+    await rig.trader.poll()
+
+
+async def _a_change(rig: TradeRig, book: Book) -> None:
+    """A part of an order filled, then the order replaced."""
+    held = placement(ONE, quantity="1003000")
+    rig.holds(held)
+    await rig.hear(held)
+    partly_filled(rig)
+    await rig.trader.poll()
+    asked = replacing(rig)
+    rig.holds(asked)
+    await rig.hear(asked)
+    await rig.trader.poll()
+
+
+def _booked(book: Book, rig: TradeRig) -> dict[str, Any]:
+    """What the book holds, and what the plugin's files keep for later. An
+    order's acknowledgement carries no key, so it is left out."""
+    rolling = rig.kept["rolling"].value
+    return {
+        **{
+            row: sorted(p.idempotency_key for p in acts if p.idempotency_key)
+            for row, acts in book.recorded.items()
+        },
+        "rolled": sorted(
+            (r.from_value_date, r.to_value_date, len(r.charge_ids))
+            for r in book.recorded["ReportValueDateRoll"]
+        ),
+        "refused": sorted(each["key"] for each in rig.trader._asked.refused),
+        "count": rig.trader._asked.refused_count,
+        "left": [
+            rig.kept["waiting"].value,
+            rig.trader._asked.fills,
+            rig.trader._asked.charges,
+            rolling.get("waiting_rolls") or [],
+        ],
+        "dates": {k: v["dates"] for k, v in (rolling.get("pairs") or {}).items()},
+    }
+
+
+@pytest.mark.parametrize("scene", [_an_accept, _a_refused_fill, _a_change])
+def test_a_stop_at_any_step_loses_nothing_and_doubles_nothing(
+    scene: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    steps = Steps(0)
+    saved = Kept.save
+
+    def save(self: Kept) -> None:
+        saved(self)
+        steps()
+
+    monkeypatch.setattr(Kept, "save", save)
+
+    async def played(at: int) -> dict[str, Any]:
+        nonlocal steps
+        steps = Steps(at)
+        rig = TradeRig(Recorder("oanda"))
+        book = Book(rig)
+        reply = lambda _: ops.ReportPlacementResult()  # noqa: E731
+        rig.recorder.answer("ReportPlacement", book._row("ReportPlacement", reply))
+        book.lost = dict.fromkeys(
+            ("ReportExecution", "ReportCharge", "ReportValueDateRoll"), steps
+        )
+        await rig.started()
+        hears = rig.hear
+
+        async def again(act: Callable[[], Any]) -> None:
+            """An act, and where the process stops in it, a new process."""
+            try:
+                await act()
+            except Stopped:
+                rig.trader = rig.make()
+                await rig.trader.start()
+                await rig.trader.poll()
+
+        async def hear(*held: ops.Placement) -> None:
+            await again(lambda: hears(*held))
+
+        monkeypatch.setattr(rig, "hear", hear)
+        making = rig.make
+
+        def polls(trader: Any) -> Any:
+            poll = trader.poll
+            trader.poll = lambda: again(poll)
+            return trader
+
+        rig.make = lambda: polls(making())  # type: ignore[method-assign]
+        polls(rig.trader)
+        steps.on = True
+        await scene(rig, book)
+        taken, steps.on = steps.taken, False
+        for _ in range(3):
+            await rig.trader.poll()
+        return {**_booked(book, rig), "steps": taken}
+
+    whole = asyncio.run(played(0))
+    assert whole["left"] == [[], {}, {}, []] and whole.pop("steps") > 10
+    count = 0
+    for at in range(1, 200):
+        stopped = asyncio.run(played(at))
+        if stopped.pop("steps") < at:
+            break
+        count = at
+        assert stopped == whole, f"stopped at step {at}"
+    assert count > 10
+
+
+def test_a_fill_is_moved_by_a_roll_once_where_the_plugin_stopped_before_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stopped at each step of a fill's report, and OANDA rolls its pair
+    before the plugin is started again: its lines are moved once."""
+    steps = Steps(0)
+    saved = Kept.save
+
+    def save(self: Kept) -> None:
+        saved(self)
+        steps()
+
+    monkeypatch.setattr(Kept, "save", save)
+
+    async def played(at: int) -> bool:
+        nonlocal steps
+        steps = Steps(at)
+        dates: dict[str, Any] = {"read": lambda _: not_held()}
+        rig = TradeRig(Recorder("oanda"), dates=lambda p: dates["read"](p))
+        book = Book(rig)
+        await rig.started()
+        await placed(rig, ONE)
+        await rig.trader.poll()  # the fill waits for its value date
+        dates["read"] = spot_of
+        steps.on = True
+        stopped = False
+        try:
+            await rig.trader.poll()
+        except Stopped:
+            stopped = True
+        steps.on = False
+        rig.venue.roll()
+        await restarted(rig, placement(ONE, filled=True))
+        for _ in range(3):
+            await rig.trader.poll()
+        assert book.fills() == [ONE] and book.charges() == [ONE], at
+        (rolled,) = book.recorded["ReportValueDateRoll"]
+        (pair,) = rig.kept["rolling"].value["pairs"].values()
+        assert pair["dates"] == [rolled.to_value_date], at
+        return stopped
+
+    count = 0
+    while asyncio.run(played(count + 1)):
+        count += 1
+    assert count > 5
