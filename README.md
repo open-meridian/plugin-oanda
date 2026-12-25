@@ -207,7 +207,25 @@ is rejected `unsupported`, nothing sent.
 - **An unanswered send** is resolved by asking OANDA for the order by its
   client ID. It is never sent again.
 - **Cancel and replace** are taken from the placement's change requests.
-- **Pause** and **stop** are honoured. A stop cancels at OANDA at once.
+- **Pause** and **stop**: a queued order is held. An order whose cancel was
+  asked while it was held is still sent when trading resumes. A stop cancels
+  working orders once, when it is heard: one in force at start, an order
+  acknowledged after it, or a cancel OANDA did not answer is missed.
+
+**Known limits of trading. Use practice accounts only:**
+
+- A fill the book recorded but whose answer was lost blocks the account: no
+  later fill, cancel or financing on it is reported, also after a restart.
+- An order's end whose report fails is not reported again, so the book shows
+  the order as working.
+- A cancel OANDA does not answer is not asked again until a restart. A
+  replace can be dropped where the account has more than 100 orders, and a
+  cancel asked while a replace is unanswered can leave the new order working.
+- A financing charge whose answer was lost is charged again.
+- A server error or an unreadable answer from OANDA is reported as a
+  rejection, though OANDA may have taken the order.
+- Of two replaces asked for, the older can be sent after a restart. A price
+  change after a change of time in force sends the first time in force.
 
 ## Custody
 
