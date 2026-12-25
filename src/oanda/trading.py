@@ -78,7 +78,8 @@ book afresh.
 terms of its request before it is first sent, and sent again as the same
 request under the same key until the book answers, after a restart too.
 Meanwhile its own order's later reports wait behind it, in OANDA's order,
-and every other order goes on. IDEMPOTENCY_CONFLICT on its key is the book
+and every other order goes on; OANDA's answer to a change waits for nothing,
+is told once, and is not kept. IDEMPOTENCY_CONFLICT on its key is the book
 holding it. One refused for good is set aside, logged and shown on
 Connection. A financing charge is kept and sent the same way, its key made
 from the account, OANDA's transaction, the trade and the placement, so one

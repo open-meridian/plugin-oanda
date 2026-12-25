@@ -208,7 +208,7 @@ is rejected `unsupported`, nothing sent.
   client ID. It is never sent again.
 - **Cancel and replace** are taken from the placement's change requests. A
   replace asks OANDA only for what is not filled yet, and waits while that is
-  not known.
+  not known. Under a stop it is not sent.
 - **Pause** and **stop**: a queued order is held. An order whose cancel was
   asked while it was held is still sent when trading resumes. A stop cancels
   working orders once, when it is heard: one in force at start, an order
@@ -216,6 +216,9 @@ is rejected `unsupported`, nothing sent.
 
 **Known limits of trading. Use practice accounts only:**
 
+- After the account in use is changed, a cancel or a stop can go to the wrong
+  account, and a financing charge to the wrong order. Before changing it, let
+  its orders end and check at OANDA.
 - A stop can leave orders working at OANDA: those working when the plugin
   starts with the stop in force, an order OANDA confirms after the stop, one
   whose cancel OANDA does not answer, and the rest where a cancel cannot be

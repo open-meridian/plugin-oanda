@@ -8,11 +8,10 @@
 - Fixed: a financing charge whose answer is lost is charged once, also where it is charged again after an accept. A charge whose answer 0.11.1 lost just before the upgrade can still be charged once more.
 - Fixed: a restart while an accepted order's financing is being charged loses no charge and no roll.
 - Fixed: a replace no longer asks OANDA for units it has filled and the book does not hold yet. Where that is not known, the replace waits and Connection says so.
-- Fixed: the answer to a cancel or replace is sent again until the deployment answers, also after a restart.
 - Fixed: a fill of one account is no longer taken for another's with the same transaction number.
-- While the deployment does not answer, no single read or retry holds a stop up for more than three unanswered fills, charges, rolls or change answers.
+- A stop waits for less: the plugin lets it in after a second of work on what waits, or after three fills, charges or rolls the deployment does not answer.
 - Connection shows the reports that wait for an answer, since when, and those refused for good. Financing that cannot be charged because its trade's fill was refused is counted there.
-- Storage: a new file, `state/asked.json`; `waiting.json` can also hold a cancel or a change's answer; `trades.json` and `rolling.json` have new fields. 0.11.1's folder is read as it is. 0.11.1 can read this folder, but loses what waits in it, except fills and rolls.
+- Storage: a new file, `state/asked.json`; `waiting.json` can also hold a cancel; `trades.json` and `rolling.json` have new fields. 0.11.1's folder is read as it is. 0.11.1 can read this folder, but loses what waits in it, except fills and rolls.
 - The README lists the trading code's known limits. Use practice accounts only.
 
 ## 0.11.1
