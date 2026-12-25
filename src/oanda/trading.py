@@ -1367,10 +1367,12 @@ class Trader(connectivity.Role):
         if not why:
             # What OANDA filled and the book does not hold yet counts too:
             # OANDA is asked for the rest alone, never for more.
+            # Kept as waiting first: the reading may stop on another's report.
+            worked.replace_waits = (placement, order, request)
+            self.shown.replaces_waiting = self._replaces_waiting()
             read = await self._take_transactions()
             known = self._filled_at_oanda(worked)
             if not read or known is None or worked.code != connection.account_id:
-                worked.replace_waits = (placement, order, request)
                 self._once(
                     f"replace:{request.change_request_id}",
                     f"{worked.placement_id}: the replace waits, nothing sent: what OANDA "
@@ -1380,7 +1382,8 @@ class Trader(connectivity.Role):
             filled = known
             if quantity <= filled:
                 why = "the new quantity is no more than what is filled"
-        worked.replace_waits = None
+            worked.replace_waits = None
+            self.shown.replaces_waiting = self._replaces_waiting()
         if why:
             # Its raw record names the venue account and the connection, as a
             # placement's rejection does (0.6.0, as SDK 0.32.0's Trader).
@@ -1454,6 +1457,11 @@ class Trader(connectivity.Role):
                 return None
             total += abs(units)
         return total
+
+    def _replaces_waiting(self) -> int:
+        return sum(
+            1 for w in self.working.values() if not w.ended and w.replace_waits is not None
+        )
 
     async def _replace_waiting(self) -> None:
         """The replaces not sent yet, looked at again; none under a stop."""
@@ -1583,11 +1591,7 @@ class Trader(connectivity.Role):
                     and not self._behind(each)
                 )
                 + sum(1 for roll in rolls if not roll.get("why") and not self._uncharged(roll)),
-                replaces_waiting=sum(
-                    1
-                    for w in self.working.values()
-                    if not w.ended and w.replace_waits is not None
-                ),
+                replaces_waiting=self._replaces_waiting(),
                 last_poll=self._now(),
                 unanswered=len(unanswered),
                 unanswered_since=str(oldest.get("since") or ""),

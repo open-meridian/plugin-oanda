@@ -978,6 +978,41 @@ def test_a_replace_waits_while_what_is_filled_is_not_known(
     run(work())
 
 
+def test_a_replace_waits_where_the_reading_before_it_stops() -> None:
+    """Another order's end, read before the replace is sent, is not answered:
+    the replace is kept, shown at once, and sent at the next poll."""
+    recorder = Recorder("oanda")
+    dead = [True]
+
+    def reported(params: Any) -> Any:
+        if dead and params.event == ops.PLACEMENT_EVENT_CANCELLED:
+            raise CallFailed("ReportPlacement", "timeout", "no answer in its time")
+        return ops.ReportPlacementResult()
+
+    async def work() -> None:
+        rig = TradeRig(recorder)
+        Book(rig)
+        recorder.answer("ReportPlacement", reported)
+        await rig.started()
+        await placed(rig, ONE, quantity="1003000")
+        await placed(rig, TWO, quantity="1003000")
+        await rig.venue.cancel(ACCOUNT, rig.venue.orders()[1]["id"])
+        asked = replacing(rig)
+        rig.holds(asked)
+        with contextlib.suppress(CallFailed):
+            await rig.hear(asked)
+        assert len(rig.venue.orders()) == 2, "nothing is sent"
+        assert rig.trader.shown.replaces_waiting == 1, "and says so"
+        dead.clear()
+        await polled(rig)
+        new = [o for o in rig.venue.orders() if o["state"] == "PENDING"]
+        assert [Decimal(o["units"]) for o in new] == [Decimal(1_003_000)]
+        assert events(recorder)[-1] == ops.PLACEMENT_EVENT_REPLACED
+        assert rig.trader.shown.replaces_waiting == 0
+
+    run(work())
+
+
 # ── A stop at every step ────────────────────────────────────────────────────
 
 
