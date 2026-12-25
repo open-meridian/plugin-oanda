@@ -48,7 +48,10 @@ jobs:
       # meridian's own installer, from the same release: it checks the binary
       # against the checksum published beside it.
       - name: Install meridian ${{ env.MERIDIAN_VERSION }}
+        # pipefail: a failed download fails the step, not only the shell's
+        # last command.
         run: |
+          set -o pipefail
           curl -fsSL "https://raw.githubusercontent.com/open-meridian/meridian-cli/v${MERIDIAN_VERSION}/install.sh" \
             | MERIDIAN_INSTALL_DIR="$HOME/.local/bin" sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
