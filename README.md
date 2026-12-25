@@ -219,7 +219,6 @@ is rejected `unsupported`, nothing sent.
 - A cancel OANDA does not answer is not asked again until a restart. A
   replace can be dropped where the account has more than 100 orders, and a
   cancel asked while a replace is unanswered can leave the new order working.
-- A financing charge whose answer was lost is charged again.
 - A server error or an unreadable answer from OANDA is reported as a
   rejection, though OANDA may have taken the order.
 - Of two replaces asked for, the older can be sent after a restart. A price

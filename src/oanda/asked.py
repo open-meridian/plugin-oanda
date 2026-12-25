@@ -56,7 +56,8 @@ def outcome_of(failed: Exception, entry: Json) -> str:
 
 
 class Asked:
-    """The file: `fills` by OANDA's transaction ID, and the `refused`."""
+    """The file: `fills` by OANDA's transaction ID, `charges` by their
+    idempotency key, and the `refused`."""
 
     def __init__(self, file: Path | None) -> None:
         self._kept = Kept(file, {})
@@ -67,6 +68,11 @@ class Asked:
     @property
     def fills(self) -> dict[str, Json]:
         held: dict[str, Json] = self._kept.value.setdefault("fills", {})
+        return held
+
+    @property
+    def charges(self) -> dict[str, Json]:
+        held: dict[str, Json] = self._kept.value.setdefault("charges", {})
         return held
 
     @property

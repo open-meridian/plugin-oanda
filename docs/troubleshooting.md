@@ -68,7 +68,7 @@ agents may not place orders on it.
 
 ## Reports not answered, or refused
 
-Connection says how many fills or rolls the deployment has not
+Connection says how many fills, charges or rolls the deployment has not
 answered, since when and why. Each is sent again as it was, and recorded
 once; meanwhile only what follows from it waits. At 500 waiting, OANDA's
 later transactions are read once some are answered. A report refused for

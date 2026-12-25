@@ -7,6 +7,7 @@ SIMULATED ONLY."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Callable
 from decimal import Decimal
 from pathlib import Path
@@ -379,6 +380,103 @@ def test_what_waits_is_bounded_and_the_rest_is_left_at_oanda(
             await polled(rig)
         assert len(book.fills()) == 4 and not rig.trader.shown.full
         assert rig.kept["waiting"].value == []
+
+    run(work())
+
+
+# ── F6: financing ───────────────────────────────────────────────────────────
+
+
+def test_a_charge_not_answered_is_booked_once_and_its_roll_names_it() -> None:
+    recorder = Recorder("oanda")
+
+    async def work() -> None:
+        rig = TradeRig(recorder)
+        book = Book(rig)
+        await rig.started()
+        await placed(rig, ONE)
+        await placed(rig, TWO)
+        await polled(rig)
+        book.lost["ReportCharge"] = of(ONE)
+        rig.venue.roll()
+        await polled(rig)
+        await polled(rig)
+        assert sorted(book.charges()) == [ONE, TWO], "the other's is charged meanwhile"
+        book.lost.clear()
+        await polled(rig)
+        assert sorted(book.charges()) == [ONE, TWO], "booked once"
+        asked = sends(recorder, "ReportCharge", ONE)
+        assert len(asked) > 1 and len(set(asked)) == 1
+        (rolled,) = book.recorded["ReportValueDateRoll"]
+        assert len(rolled.charge_ids) == 2
+
+    run(work())
+
+
+def test_a_charge_not_answered_is_booked_once_after_a_restart() -> None:
+    async def work() -> None:
+        rig = TradeRig(Recorder("oanda"))
+        book = Book(rig)
+        await rig.started()
+        await placed(rig, ONE)
+        await polled(rig)
+        book.lost["ReportCharge"] = every
+        rig.venue.roll()
+        await polled(rig)
+        book.lost.clear()
+        await restarted(rig, placement(ONE, filled=True))
+        await polled(rig)
+        assert book.charges() == [ONE]
+
+    run(work())
+
+
+def test_a_charge_repeated_after_an_accept_is_booked_once() -> None:
+    recorder = Recorder("oanda")
+
+    async def work() -> None:
+        rig = TradeRig(recorder)
+        book = Book(rig)
+        await rig.started()
+        order_id = rig.venue.in_the_app("EUR_USD", Decimal(2000))
+        await polled(rig)
+        rig.venue.roll()
+        await polled(rig)
+        book.lost["ReportCharge"] = of(ACC)
+        made = placement(ACC, venue_order_id=order_id, filled=True)
+        rig.holds(made)
+        with contextlib.suppress(CallFailed):
+            await rig.hear(made)
+        await polled(rig)
+        book.lost.clear()
+        await restarted(rig, made)
+        await polled(rig)
+        assert book.charges() == ["", ACC]
+        keys = [p.idempotency_key for p in book.recorded["ReportCharge"]]
+        assert len(set(keys)) == 2 and all(keys)
+        (rolled,) = book.recorded["ReportValueDateRoll"]
+        assert list(rolled.charge_ids) == ["CHG-1"]
+
+    run(work())
+
+
+def test_a_charge_refused_for_good_stops_nothing_but_itself_and_is_shown() -> None:
+    async def work() -> None:
+        rig = TradeRig(Recorder("oanda"))
+        book = Book(rig)
+        await rig.started()
+        await placed(rig, ONE)
+        await placed(rig, TWO)
+        await polled(rig)
+        reason = sidecar_pb2.REFUSAL_REASON_ORDER_STATE
+        book.refused["ReportCharge"] = (of(ONE), reason)
+        rig.venue.roll()
+        for _ in range(REFUSED_MOST):
+            await polled(rig)
+        assert book.charges() == [TWO]
+        assert rig.trader.shown.refused == 1 and rig.trader.shown.unanswered == 0
+        (rolled,) = book.recorded["ReportValueDateRoll"]
+        assert len(rolled.charge_ids) == 1, "the roll goes on, naming what is booked"
 
     run(work())
 
