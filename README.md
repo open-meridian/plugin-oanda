@@ -225,6 +225,8 @@ is rejected `unsupported`, nothing sent.
   recorded. After a stop, check at OANDA.
 - An order's end whose report fails is not reported again, so the book shows
   the order as working.
+- The answer to a cancel or a replace is reported once. Where that report is
+  lost, the book shows the change as still pending until a restart.
 - A cancel OANDA does not answer is not asked again until a restart. A
   replace can be dropped where the account has more than 100 orders, and a
   cancel asked while a replace is unanswered can leave the new order working.
