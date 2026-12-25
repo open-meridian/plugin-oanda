@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 from meridian import CallFailed, CommandRefused
+from meridian.operations import as_decimal
 from meridian.plugin.v1 import operations_pb2 as ops
 from meridian.suites import Recorder
 from meridian.v1 import sidecar_pb2
@@ -23,7 +24,7 @@ from oanda import synthetic, trading
 from oanda.asked import REFUSED_MOST
 from oanda.trading import execution_id
 
-from rigs import ACCOUNT, TradeRig, not_held, placement, spot_of
+from rigs import ACCOUNT, TradeRig, asking, money, not_held, placement, spot_of
 
 ONE = "PLC-01JAE0000000000000000ONE"
 TWO = "PLC-01JAE0000000000000000TWO"
@@ -358,6 +359,47 @@ def test_an_orders_reports_never_overtake_its_fill() -> None:
     assert told[-1].row == "ReportPlacement"
     assert told[-1].params.event == ops.PLACEMENT_EVENT_CANCELLED
     assert told[-2].row == "ReportExecution"
+
+
+def test_a_changes_answer_never_overtakes_its_orders_fill() -> None:
+    """A partial fill not answered, then a replace OANDA takes: the book
+    hears it replaced after the fill, a restart between or not."""
+    recorder = Recorder("oanda")
+
+    async def work() -> None:
+        rig = TradeRig(recorder)
+        book = Book(rig)
+        await rig.started()
+        size = f"{synthetic.WORKS}"
+        await placed(rig, ONE, quantity=size)
+        (order,) = rig.venue.orders()
+        rig.venue._add(
+            "ORDER_FILL", rig.venue._clock.text(), orderID=order["id"], clientOrderID=ONE,
+            instrument="EUR_USD", units="3000", fullVWAP="1.08000", price="1.08000",
+        )  # fmt: skip
+        book.lost["ReportExecution"] = every
+        await polled(rig)
+        working = ops.PLACEMENT_STATE_WORKING
+        held = placement(ONE, quantity=size, state=working, venue_order_id=order["id"])
+        replace = asking(held, ops.PLACEMENT_CHANGE_KIND_REPLACE, limit_price=money("1.07500"))
+        rig.holds(replace)
+        await rig.hear(replace)
+        assert len(rig.venue.orders()) == 2, "OANDA is asked at once"
+        replaced = ops.PLACEMENT_EVENT_REPLACED
+        assert all(p.event != replaced for p in recorder.on("ReportPlacement"))
+        rig.holds(held)
+        rig.trader = rig.make()
+        await rig.trader.start()
+        book.lost.clear()
+        await polled(rig)
+        assert rig.kept["waiting"].value == []
+
+    run(work())
+    told = [s for s in recorder.sent if s.row in ("ReportExecution", "ReportPlacement")]
+    assert told[-2].row == "ReportExecution"
+    assert told[-1].row == "ReportPlacement"
+    assert told[-1].params.event == ops.PLACEMENT_EVENT_REPLACED
+    assert as_decimal(told[-1].params.limit_price.amount) == Decimal("1.07500")
 
 
 def test_what_waits_is_bounded_and_the_rest_is_left_at_oanda(

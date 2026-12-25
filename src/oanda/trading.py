@@ -219,6 +219,9 @@ PLACEMENT_TYPES: tuple[int, ...] = (ops.PLACEMENT_TYPE_DMA,)
 POLL_SECONDS = 5
 SYNTHETIC_POLL_SECONDS = 1
 
+#: A change's answer kept among the transactions that wait.
+CHANGE_ANSWERED = "CHANGE_ANSWERED"
+
 #: The seconds a report is given to be answered, and how many may go without
 #: an answer before a read or a retry leaves the rest to the next poll.
 BOOK_SECONDS = 10.0
@@ -334,6 +337,13 @@ def _txn(transaction_id: str) -> int:
         return int(transaction_id)
     except ValueError:
         return 0
+
+
+def _place(transaction_id: str) -> tuple[int, int]:
+    """Where a report stands among OANDA's transactions: a change's answer
+    kept behind one (`<transaction>+<n>`) follows it."""
+    after, _, n = transaction_id.partition("+")
+    return _txn(after), _txn(n)
 
 
 def _charge_id(done: Any) -> str:
@@ -1342,11 +1352,13 @@ class Trader(connectivity.Role):
             }
             raw = self._keep(connection, [call(OFFERED, stated, why)], "offered")
             log.info("%s: the replace was rejected unsupported: %s", worked.placement_id, why)
-            await self.report_placement(
-                placement_id=worked.placement_id,
-                event=ops.PLACEMENT_EVENT_REJECTED,
-                rejection_reason=ops.REJECTION_REASON_UNSUPPORTED,
-                raw_record=raw,
+            await self._change_answered(
+                worked,
+                {
+                    "event": int(ops.PLACEMENT_EVENT_REJECTED),
+                    "reason": int(ops.REJECTION_REASON_UNSUPPORTED),
+                    "raw": raw.key,
+                },
             )
             return
         client_id = replacement_client_id(worked.placement_id, worked.replaced + 1)
@@ -1397,30 +1409,29 @@ class Trader(connectivity.Role):
         if new_id and new_id not in worked.order_ids:
             worked.order_ids.append(new_id)
         worked.quantity = quantity
-        await self.report_placement(
-            placement_id=worked.placement_id,
-            event=ops.PLACEMENT_EVENT_REPLACED,
-            venue_order_id=worked.oanda_order_id,
-            quantity=quantity,
-            limit_price=(
-                None
-                if limit is None
-                else meridian.Money(as_decimal(limit.amount), limit.currency_code)
-            ),
-            raw_record=raw,
-        )
+        answer: Json = {
+            "event": int(ops.PLACEMENT_EVENT_REPLACED),
+            "venue_order_id": worked.oanda_order_id,
+            "quantity": f"{quantity:f}",
+            "raw": raw.key,
+        }
+        if limit is not None:
+            answer["limit"] = [f"{as_decimal(limit.amount):f}", limit.currency_code]
+        await self._change_answered(worked, answer)
 
     async def _change_refused(
         self, worked: Worked, failure: VenueError, raw: ops.RawRecordRef
     ) -> None:
         code = str(failure.said.get("errorCode") or failure.status or "")
         text = str(failure.said.get("errorMessage") or "OANDA refused the change")
-        await self.report_placement(
-            placement_id=worked.placement_id,
-            event=ops.PLACEMENT_EVENT_REJECTED,
-            rejection_reason=ops.REJECTION_REASON_VENUE_REJECTED,
-            rejection_as_reported=ops.AsReported(scheme=ERROR_SCHEME, code=code, text=text),
-            raw_record=raw,
+        await self._change_answered(
+            worked,
+            {
+                "event": int(ops.PLACEMENT_EVENT_REJECTED),
+                "reason": int(ops.REJECTION_REASON_VENUE_REJECTED),
+                "as_reported": {"scheme": ERROR_SCHEME, "code": code, "text": text},
+                "raw": raw.key,
+            },
         )
 
     async def _replace_unanswered(self, connection: Connection, worked: Worked) -> None:
@@ -1469,6 +1480,7 @@ class Trader(connectivity.Role):
                 for each in (
                     *self._asked.fills.values(),
                     *self._asked.charges.values(),
+                    *self._waiting.value,
                     *rolls,
                 )
                 if each.get("why")
@@ -1486,7 +1498,9 @@ class Trader(connectivity.Role):
                 waiting=sum(
                     1
                     for each in self._waiting.value
-                    if str(each.get("id")) not in self._asked.fills and not self._behind(each)
+                    if each.get("type") == "ORDER_FILL"
+                    and str(each.get("id")) not in self._asked.fills
+                    and not self._behind(each)
                 )
                 + sum(1 for roll in rolls if not roll.get("why") and not self._uncharged(roll)),
                 last_poll=self._now(),
@@ -1575,6 +1589,8 @@ class Trader(connectivity.Role):
     def _order_named(self, transaction: Json) -> str:
         """The order a transaction is of: the placement it was sent for, else
         OANDA's own order."""
+        if transaction.get("type") == CHANGE_ANSWERED:
+            return str(transaction["placement"])
         order_id = str(transaction.get("orderID") or "")
         client = str(transaction.get("clientOrderID") or "")
         worked = self._by_order(order_id, client)
@@ -1593,13 +1609,51 @@ class Trader(connectivity.Role):
     def _waits_before(self, named: str, transaction_id: str) -> bool:
         """Whether a report of the order `named`, from a transaction before
         this one, still waits: a fill or a cancel, or a charge."""
-        txn = _txn(transaction_id)
-        return any(
-            _txn(str(each.get("id") or "")) < txn and self._order_named(each) == named
+        place = _place(transaction_id)
+        return any(before < place for before in self._places(named))
+
+    def _places(self, named: str) -> list[tuple[int, int]]:
+        """Where each report of the order `named` that waits stands."""
+        return [
+            _place(str(each.get("id") or ""))
             for each in self._waiting.value
-        ) or any(
-            _txn(each["txn"]) < txn and each["order"] == named
+            if self._order_named(each) == named
+        ] + [
+            _place(each["txn"])
             for each in self._asked.charges.values()
+            if each["order"] == named
+        ]
+
+    async def _change_answered(self, worked: Worked, answer: Json) -> None:
+        """OANDA's answer to a change of an order reported, or kept behind the
+        reports of the order that wait."""
+        places = self._places(worked.placement_id)
+        if not places:
+            await self._send_change(worked.placement_id, answer)
+            return
+        after, n = max(places)
+        self._wait(
+            {
+                "id": f"{after}+{n + 1}",
+                "type": CHANGE_ANSWERED,
+                "placement": worked.placement_id,
+                "since": self._now().isoformat(),
+                "answer": answer,
+            }
+        )
+
+    async def _send_change(self, placement_id: str, answer: Json, key: str = "") -> Any:
+        limit, reported = answer.get("limit"), answer.get("as_reported")
+        return await self.report_placement(
+            placement_id=placement_id,
+            event=answer["event"],
+            rejection_reason=answer.get("reason"),
+            rejection_as_reported=None if reported is None else ops.AsReported(**reported),
+            venue_order_id=answer.get("venue_order_id", ""),
+            quantity=Decimal(answer["quantity"]) if "quantity" in answer else None,
+            limit_price=None if limit is None else meridian.Money(Decimal(limit[0]), limit[1]),
+            raw_record=self.plugin.raw_record(answer["raw"]),
+            idempotency_key=key,
         )
 
     async def _told(
@@ -2484,6 +2538,19 @@ class Trader(connectivity.Role):
         if transaction.get("type") == "ORDER_CANCEL":
             await self._cancelled(connection, transaction)
             return True
+        if transaction.get("type") == CHANGE_ANSWERED:
+            pid, answer = str(transaction["placement"]), transaction["answer"]
+            key = f"change:{pid}:{transaction['id']}:{answer['raw']}"
+            outcome, _ = await self._told(
+                f"{pid}: a change's answer",
+                transaction,
+                lambda: self._send_change(pid, answer, key),
+            )
+            if outcome == WAITS:
+                self._waiting.save()
+            else:
+                self._asked.save()
+            return outcome != WAITS
         client = str(transaction.get("clientOrderID") or "")
         worked = self._by_order(str(transaction.get("orderID") or ""), client)
         pid = placement_of_client(client) if client else ""
