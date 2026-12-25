@@ -71,7 +71,7 @@ agents may not place orders on it.
 Connection says how many fills, charges or rolls wait for the deployment's
 answer, since when and why. Each is sent again unchanged and recorded once.
 Only what follows from it waits; other orders go on. Each is given ten
-seconds. After three without an answer the plugin
+seconds. After three reports or reads without an answer the plugin
 pauses sending until its next try, and a stop heard meanwhile goes first. It
 also lets a stop in after each second of work, between two reports. A fill of
 another account is sent once that account is in use again.
